@@ -57,6 +57,7 @@ import {
   createOptimisticDisplayMessage,
   encodeMessagePayload,
   encodeReactionPayload,
+  groupEpochOf,
   mergeMessages,
   mergeReactions,
   resolveEnvelope,
@@ -1187,6 +1188,7 @@ const App = () => {
             sender_id: currentUser.id,
             sender_device_id: deviceId ?? undefined,
             target_id: distribution.userId,
+            group_epoch: activeChat.membership_epoch,
             ciphertext: distribution.ciphertext,
             sent_at: new Date().toISOString(),
           });
@@ -1254,6 +1256,7 @@ const App = () => {
       sender_device_id: deviceId ?? undefined,
       target_id: peer.user_id,
       envelopes,
+      group_epoch: groupEpochOf(activeChat),
       is_media: Boolean(attachment),
       sent_at: new Date().toISOString(),
     };
@@ -1333,6 +1336,7 @@ const App = () => {
         sender_device_id: deviceId ?? undefined,
         target_id: peer.user_id,
         envelopes,
+        group_epoch: groupEpochOf(activeChat),
         is_media: false,
         sent_at: sentAt,
       } satisfies ChatMessageEvent);

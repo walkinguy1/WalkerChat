@@ -11,6 +11,16 @@ import type {
   StructuredMessagePayload,
 } from '../types/chat';
 
+/**
+ * The membership epoch to stamp on outbound traffic for a chat.
+ *
+ * Direct chats have no epoch; sending one there would be refused by the server.
+ */
+export const groupEpochOf = (chat: {
+  kind: 'room' | 'direct';
+  membership_epoch: number;
+}): number | undefined => (chat.kind === 'room' ? chat.membership_epoch : undefined);
+
 /** A delayed decrypt may update the view only while its conversation is still active. */
 export const belongsToActiveChat = (messageChatId: string, activeChatId: string | null): boolean =>
   activeChatId !== null && messageChatId === activeChatId;

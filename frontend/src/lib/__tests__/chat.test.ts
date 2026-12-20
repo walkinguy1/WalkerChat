@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, mergeMessages } from '../chat';
+import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, groupEpochOf, mergeMessages } from '../chat';
 import type { DisplayMessage } from '../../types/chat';
 
 const message = (overrides: Partial<DisplayMessage>): DisplayMessage => ({
@@ -170,5 +170,16 @@ describe('acknowledgeMessage', () => {
 
     const acknowledged = acknowledgeMessage([first, second], 'client-1', 'server-1', '2026-09-05T10:00:00');
     expect(acknowledged.find((entry) => entry.clientMessageId === 'client-2')?.state).toBe('sending');
+  });
+});
+
+describe('groupEpochOf', () => {
+  it('stamps the epoch on rooms', () => {
+    expect(groupEpochOf({ kind: 'room', membership_epoch: 4 })).toBe(4);
+    expect(groupEpochOf({ kind: 'room', membership_epoch: 0 })).toBe(0);
+  });
+
+  it('leaves direct chats without one, which the server would refuse', () => {
+    expect(groupEpochOf({ kind: 'direct', membership_epoch: 0 })).toBeUndefined();
   });
 });

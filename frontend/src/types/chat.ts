@@ -16,6 +16,11 @@ export type ChatMessageEvent = {
    * one ciphertext for the whole membership.
    */
   envelopes: Record<string, string>;
+  /**
+   * The group's membership epoch the ciphertext was keyed under. Present on group
+   * messages only; the server refuses a group message whose epoch is not current.
+   */
+  group_epoch?: number | null;
   is_media?: boolean;
   sent_at?: string;
 };
@@ -123,6 +128,8 @@ export type ChatMessageRecord = {
   sender_device_row_id: string | null;
   /** The one envelope addressed to this device. */
   ciphertext: string;
+  /** The group epoch this message was keyed under; null for direct chats. */
+  group_epoch?: number | null;
   status: string;
   is_media: boolean;
   sent_at: string;
@@ -152,6 +159,8 @@ export type SenderKeyEvent = {
   /** Server-resolved, so the recipient keys its session on a verified value. */
   sender_device_row_id?: string | null;
   target_id: string;
+  /** The membership epoch this key belongs to; the server refuses any other. */
+  group_epoch: number;
   ciphertext: string;
   sent_at?: string;
 };
@@ -238,6 +247,8 @@ export type BootstrapChat = {
   /** Drives the Rooms / Direct split in the sidebar. */
   kind: 'room' | 'direct';
   member_count: number;
+  /** Bumped by the server on every member add or remove. Group sender keys are per-epoch. */
+  membership_epoch: number;
   summary: string;
   members: BootstrapChatMember[];
 };
