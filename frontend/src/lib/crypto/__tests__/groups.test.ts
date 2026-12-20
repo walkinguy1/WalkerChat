@@ -2,9 +2,15 @@ import 'fake-indexeddb/auto';
 
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { GroupSessionManager, decodeDistribution, encodeDistribution } from '../groups';
+import {
+  GroupSessionManager,
+  InvalidDistribution,
+  decodeDistribution,
+  encodeDistribution,
+} from '../groups';
 import { DecryptionFailure, SessionManager, bootstrapIdentity } from '../session';
 import { buildDistribution, createSenderKey } from '../senderKey';
+import { toBase64, utf8 } from '../primitives';
 import { CryptoStore } from '../store';
 import { Directory } from './directory';
 import { installWebLocks } from './webLocks';
@@ -59,13 +65,18 @@ class Member {
   async receiveDistribution(
     from: { userId: string; deviceRowId: string },
     ciphertext: string,
+    members: readonly string[] = ['alice', 'bob', 'carol'],
   ): Promise<void> {
     const plaintext = await this.sessions.decrypt(from, ciphertext);
     const distribution = decodeDistribution(plaintext);
     if (!distribution) {
       throw new Error('Expected a sender key distribution');
     }
-    await this.groups.acceptDistribution(distribution);
+    await this.groups.acceptDistribution(distribution, {
+      groupId: GROUP,
+      authenticatedSenderId: from.userId,
+      memberIds: members,
+    });
   }
 
   close(): void {
@@ -318,5 +329,124 @@ describe('groups across multiple devices', () => {
     expect(distributions).toHaveLength(2);
 
     alice.close();
+  });
+});
+
+describe('distribution decoding is strict', () => {
+  const valid = () => {
+    const state = createSenderKey(GROUP, 'alice');
+    return JSON.parse(encodeDistribution(buildDistribution(state))) as Record<string, unknown>;
+  };
+
+  it.each([
+    ['a negative iteration', { iteration: -1 }],
+    ['a fractional iteration', { iteration: 1.5 }],
+    ['an iteration past uint32', { iteration: 2 ** 32 }],
+    ['a string iteration', { iteration: '3' }],
+    ['a short chain key', { chainKey: toBase64(new Uint8Array(16)) }],
+    ['a short signing key', { signingPublicKey: toBase64(new Uint8Array(31)) }],
+    ['a non-string owner', { senderId: 7 }],
+  ])('returns null for %s', (_label, override) => {
+    expect(decodeDistribution(JSON.stringify({ ...valid(), ...override }))).toBeNull();
+  });
+
+  it('still accepts the largest legal iteration', () => {
+    const decoded = decodeDistribution(JSON.stringify({ ...valid(), iteration: 2 ** 32 - 1 }));
+    expect(decoded?.iteration).toBe(2 ** 32 - 1);
+  });
+});
+
+describe('a distribution is bound to the authenticated sender', () => {
+  it('rejects a member who claims to be someone else', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+    const mallory = await Member.create('carol', directory);
+
+    // Mallory builds a chain under her own signing key, but labels it as Alice's, then
+    // sends it to Bob over her *own* genuine pairwise session.
+    const forged = createSenderKey(GROUP, 'alice');
+    const envelopes = await mallory.sessions.encryptForUser('bob', encodeDistribution(buildDistribution(forged)));
+    const [ciphertext] = Object.values(envelopes);
+
+    await expect(
+      bob.receiveDistribution(
+        { userId: 'carol', deviceRowId: mallory.deviceRowId },
+        ciphertext,
+      ),
+    ).rejects.toThrow(InvalidDistribution);
+
+    // Nothing was installed, so Bob holds no chain for "alice" at all.
+    await expect(bob.groups.decrypt(GROUP, 'alice', toBase64(utf8('forged')))).rejects.toThrow(
+      DecryptionFailure,
+    );
+
+    [alice, bob, mallory].forEach((member) => member.close());
+  });
+
+  it('rejects a distribution addressed to a different group', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+
+    const other = createSenderKey('some-other-group', 'alice');
+    const envelopes = await alice.sessions.encryptForUser('bob', encodeDistribution(buildDistribution(other)));
+    const [ciphertext] = Object.values(envelopes);
+
+    await expect(
+      bob.receiveDistribution({ userId: 'alice', deviceRowId: alice.deviceRowId }, ciphertext),
+    ).rejects.toThrow(InvalidDistribution);
+
+    alice.close();
+    bob.close();
+  });
+
+  it('rejects a distribution from someone who is not a member', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+
+    const { distributions } = await alice.groups.encrypt(GROUP, ['alice', 'bob'], 'hi');
+
+    await expect(
+      bob.receiveDistribution(
+        { userId: 'alice', deviceRowId: alice.deviceRowId },
+        distributions[0].ciphertext,
+        ['bob', 'carol'], // Alice has been removed from this roster.
+      ),
+    ).rejects.toThrow(InvalidDistribution);
+
+    alice.close();
+    bob.close();
+  });
+});
+
+describe('removed member, with their key material still on hand', () => {
+  it('cannot read a message sent after rotation', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+    const carol = await Member.create('carol', directory);
+
+    const before = await broadcast(alice, [alice, bob, carol], 'carol is still here');
+    expect(await carol.groups.decrypt(GROUP, 'alice', before)).toBe('carol is still here');
+
+    // Unlike the older rotation test, Carol's store stays open: she keeps every key she
+    // was ever given, which is exactly the adversary removal has to defeat.
+    const remaining = [alice, bob];
+    const distributions = await alice.groups.rotate(GROUP, ['alice', 'bob']);
+    expect(distributions.every((d) => d.userId !== 'carol')).toBe(true);
+    for (const distribution of distributions) {
+      const recipient = remaining.find((member) => member.deviceRowId === distribution.deviceRowId);
+      await recipient?.receiveDistribution(
+        { userId: 'alice', deviceRowId: alice.deviceRowId },
+        distribution.ciphertext,
+        ['alice', 'bob'],
+      );
+    }
+
+    const after = await alice.groups.encrypt(GROUP, ['alice', 'bob'], 'carol is gone');
+    expect(await bob.groups.decrypt(GROUP, 'alice', after.message)).toBe('carol is gone');
+    await expect(carol.groups.decrypt(GROUP, 'alice', after.message)).rejects.toThrow(
+      DecryptionFailure,
+    );
+
+    [alice, bob, carol].forEach((member) => member.close());
   });
 });

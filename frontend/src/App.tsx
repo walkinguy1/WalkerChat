@@ -330,14 +330,14 @@ const App = () => {
         return;
       }
 
-      if (!activeChat || !currentUser) {
+      if (message.type === 'sender_key') {
+        // Group key setup. It is for whichever group it names, not necessarily the one on
+        // screen, so it is handled before the active-chat guard below.
+        void acceptSenderKeyRef.current?.(message);
         return;
       }
 
-      if (message.type === 'sender_key') {
-        // Group key setup. It arrives over the pairwise session, so accepting it is
-        // proof the sender holds that session, not merely that they claim to.
-        void acceptSenderKeyRef.current?.(message);
+      if (!activeChat || !currentUser) {
         return;
       }
 
@@ -673,14 +673,38 @@ const App = () => {
           event.ciphertext,
         );
         const distribution = decodeDistribution(plaintext);
-        if (distribution && distribution.distributionId === event.chat_id) {
-          await groupManager.acceptDistribution(distribution);
+        if (!distribution) {
+          return;
         }
-      } catch {
-        // Nothing to show the user: this is key setup, not conversation.
+
+        const rosterOf = (payload: BootstrapResponse | null) =>
+          payload?.chats
+            .find((chat) => chat.id === event.chat_id)
+            ?.members.map((member) => member.user_id) ?? [];
+
+        let memberIds = rosterOf(bootstrap);
+        if (!memberIds.includes(event.sender_id) && authToken) {
+          // Our roster is only fetched once per session, so a member added since then is
+          // unknown to it. The server is authoritative: refresh before refusing.
+          const fresh = await fetchBootstrap(apiUrl, authToken);
+          setBootstrap(fresh);
+          memberIds = rosterOf(fresh);
+        }
+
+        await groupManager.acceptDistribution(distribution, {
+          groupId: event.chat_id,
+          // The relay verified event.sender_id against the socket user, and the pairwise
+          // session just proved that user holds the ratchet that decrypted this.
+          authenticatedSenderId: event.sender_id,
+          memberIds,
+        });
+      } catch (error) {
+        // Nothing to show the user: this is key setup, not conversation. Log it so a
+        // rejected distribution is diagnosable rather than silent.
+        console.warn('Rejected a sender key distribution.', error);
       }
     },
-    [groupManager, sessionManager],
+    [authToken, bootstrap, groupManager, sessionManager],
   );
 
   useEffect(() => {

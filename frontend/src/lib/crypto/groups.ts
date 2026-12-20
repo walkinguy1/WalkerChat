@@ -6,7 +6,7 @@
  * therefore depend on 1:1 sessions working, and inherit their authentication -- a
  * distribution message can only have come from someone who holds that pairwise session.
  */
-import { fromBase64, fromUtf8, toBase64, utf8 } from './primitives';
+import { KEY_LEN, fromBase64, fromUtf8, toBase64, utf8 } from './primitives';
 import {
   acceptDistribution,
   buildDistribution,
@@ -22,6 +22,36 @@ import { DecryptionFailure } from './session';
 
 /** Marks a pairwise plaintext as a sender key distribution rather than a chat message. */
 const DISTRIBUTION_MARKER = '_wc_sender_key';
+
+/** Largest value the uint32 iteration field of the wire format can carry. */
+const MAX_ITERATION = 0xffffffff;
+
+/**
+ * A sender key distribution was well formed but must not be trusted: wrong group, a
+ * sender that is not who the pairwise session says it is, or a non-member.
+ */
+export class InvalidDistribution extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidDistribution';
+  }
+}
+
+/**
+ * What the caller knows about a distribution from *outside* its plaintext.
+ *
+ * Everything inside the plaintext is chosen by whoever encrypted it, so none of it can
+ * be used to decide who the sender is. These values come from the authenticated
+ * channel instead.
+ */
+export type DistributionContext = {
+  /** The group the distribution arrived for (the chat id on the relay event). */
+  groupId: string;
+  /** Who the pairwise session says sent it: the user whose ratchet decrypted it. */
+  authenticatedSenderId: string;
+  /** The group's current membership, from the server. */
+  memberIds: readonly string[];
+};
 
 export type EncodedDistribution = {
   [DISTRIBUTION_MARKER]: 1;
@@ -53,16 +83,36 @@ export const decodeDistribution = (plaintext: string): SenderKeyDistribution | n
     if (parsed[DISTRIBUTION_MARKER] !== 1) {
       return null;
     }
-    if (!parsed.distributionId || !parsed.senderId || !parsed.chainKey || !parsed.signingPublicKey) {
+    if (
+      typeof parsed.distributionId !== 'string' ||
+      typeof parsed.senderId !== 'string' ||
+      typeof parsed.chainKey !== 'string' ||
+      typeof parsed.signingPublicKey !== 'string' ||
+      !parsed.distributionId ||
+      !parsed.senderId
+    ) {
+      return null;
+    }
+
+    // The iteration is attacker-controlled once a member is hostile. Anything that is not
+    // a uint32 would wrap in the wire format and desynchronise the chain.
+    const iteration = parsed.iteration ?? 0;
+    if (!Number.isInteger(iteration) || iteration < 0 || iteration > MAX_ITERATION) {
+      return null;
+    }
+
+    const chainKey = fromBase64(parsed.chainKey);
+    const signingPublicKey = fromBase64(parsed.signingPublicKey);
+    if (chainKey.length !== KEY_LEN || signingPublicKey.length !== KEY_LEN) {
       return null;
     }
 
     return {
       distributionId: parsed.distributionId,
       senderId: parsed.senderId,
-      iteration: parsed.iteration ?? 0,
-      chainKey: fromBase64(parsed.chainKey),
-      signingPublicKey: fromBase64(parsed.signingPublicKey),
+      iteration,
+      chainKey,
+      signingPublicKey,
     };
   } catch {
     return null;
@@ -171,12 +221,38 @@ export class GroupSessionManager {
     }));
   }
 
-  /** Store a sender key received from another member. */
-  async acceptDistribution(distribution: SenderKeyDistribution): Promise<void> {
+  /**
+   * Store a sender key received from another member.
+   *
+   * Fails closed. The distribution's own fields are attacker-chosen, so before anything
+   * is stored it must agree with what the authenticated pairwise session proved:
+   *
+   * - it is for the group it arrived for, not another one;
+   * - its claimed owner is the user whose session decrypted it. Without this a member
+   *   could install a chain for *someone else* under their own signing key and then
+   *   forge that person's messages;
+   * - that user is currently a member of the group.
+   */
+  async acceptDistribution(
+    distribution: SenderKeyDistribution,
+    context: DistributionContext,
+  ): Promise<void> {
+    if (distribution.distributionId !== context.groupId) {
+      throw new InvalidDistribution('Sender key distribution is for a different group.');
+    }
+    if (distribution.senderId !== context.authenticatedSenderId) {
+      throw new InvalidDistribution(
+        'Sender key distribution names a different owner than the session that carried it.',
+      );
+    }
+    if (!context.memberIds.includes(context.authenticatedSenderId)) {
+      throw new InvalidDistribution('Sender key distribution is from a non-member.');
+    }
     if (distribution.senderId === this.selfId) {
       // Our own key, echoed back from another device. Ours is authoritative.
       return;
     }
+
     await this.store.withExclusiveLock(`group:${distribution.distributionId}`, () =>
       this.store.saveSenderKey(acceptDistribution(distribution)),
     );
