@@ -23,10 +23,10 @@ from app.schemas.chat import (
 from app.services.chat import (
     build_presence_events,
     chat_member_ids,
-    ensure_directed_delivery_allowed,
     envelopes_for_message,
     persist_chat_message,
     set_presence_state,
+    validate_sender_key_event,
     validate_typing_event,
     validate_webrtc_event,
 )
@@ -124,6 +124,8 @@ async def websocket_endpoint(
                         "message_id": stored_message.id,
                         "sent_at": stored_message.sent_at,
                         "envelopes": envelopes,
+                        # What was stored, not what this attempt claimed.
+                        "group_epoch": stored_message.group_epoch,
                         # Server-resolved, not taken from the sender's claim: receivers
                         # key their ratchet session on it.
                         "sender_device_row_id": (
@@ -165,12 +167,7 @@ async def websocket_endpoint(
                 # payload is key material, and the server has no reason to keep it.
                 async with SessionLocal() as session:
                     try:
-                        await ensure_directed_delivery_allowed(
-                            session,
-                            chat_id=event.chat_id,
-                            sender_id=event.sender_id,
-                            target_id=event.target_id,
-                        )
+                        await validate_sender_key_event(session, event)
                     except PermissionError as exc:
                         await manager.send_to_socket(
                             websocket, ErrorEvent(detail=str(exc)).model_dump()

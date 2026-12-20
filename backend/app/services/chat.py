@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from app.schemas.chat import (
     DemoChatSummary,
     DemoUserProfile,
     PresenceEvent,
+    SenderKeyEvent,
     TypingEvent,
     WebRTCSignalEvent,
 )
@@ -207,6 +208,7 @@ def _to_record(message: Message, ciphertext: str) -> ChatMessageRecord:
             str(message.sender_device_id) if message.sender_device_id else None
         ),
         ciphertext=ciphertext,
+        group_epoch=message.group_epoch,
         status=message.status.value,
         is_media=message.is_media,
         sent_at=message.sent_at,
@@ -233,6 +235,91 @@ async def _resolve_device_rows(session: AsyncSession, keys: list[str]) -> set[UU
     )
 
 
+class StaleGroupEpoch(PermissionError):
+    """The group's membership changed since the sender keyed this traffic."""
+
+
+async def current_membership_epoch(session: AsyncSession, chat_id: UUID) -> int:
+    epoch = await session.scalar(select(Chat.membership_epoch).where(Chat.id == chat_id))
+    return int(epoch or 0)
+
+
+async def bump_membership_epoch(session: AsyncSession, chat_id: UUID) -> int:
+    """
+    Move a group to its next epoch and return it.
+
+    A single `UPDATE ... RETURNING`, so two concurrent membership changes each get a
+    distinct epoch rather than both reading N and both writing N + 1. The caller commits,
+    which keeps the member change and the epoch change in one transaction.
+    """
+    epoch = await session.scalar(
+        update(Chat)
+        .where(Chat.id == chat_id)
+        .values(membership_epoch=Chat.membership_epoch + 1)
+        .returning(Chat.membership_epoch)
+    )
+    if epoch is None:
+        raise ValueError("Chat not found.")
+    return int(epoch)
+
+
+async def validate_sender_key_event(session: AsyncSession, event: SenderKeyEvent) -> None:
+    """
+    A distribution is only meaningful inside one group epoch.
+
+    Both ends must be current members, the chat must be a group, and the epoch must be
+    the group's present one. None of this needs the key material, which the server never
+    sees.
+    """
+    await ensure_directed_delivery_allowed(
+        session,
+        chat_id=event.chat_id,
+        sender_id=event.sender_id,
+        target_id=event.target_id,
+    )
+    chat = await session.get(Chat, event.chat_id)
+    if chat is None or chat.type != ChatType.GROUP:
+        raise PermissionError("Sender keys only apply to group chats.")
+    if event.group_epoch != (chat.membership_epoch or 0):
+        raise StaleGroupEpoch(
+            "Sender key is for an outdated group membership. Refresh the group and rotate."
+        )
+
+
+async def _validate_message_shape(
+    session: AsyncSession, event: ChatMessageEvent
+) -> int | None:
+    """
+    Check envelope shape and epoch against the chat type. Returns the epoch to store.
+
+    Without this a group message could carry per-device envelopes, a direct message could
+    claim the shared group envelope, and a group message could be accepted under a key
+    epoch the membership has already moved past.
+    """
+    # FOR SHARE: a concurrent add/remove has to wait for this transaction, so a message is
+    # either wholly before a membership change or wholly rejected by it.
+    chat = await session.scalar(
+        select(Chat).where(Chat.id == event.chat_id).with_for_update(read=True)
+    )
+    if chat is None:
+        raise PermissionError("Chat not found.")
+
+    if chat.type == ChatType.GROUP:
+        if set(event.envelopes) != {GROUP_ENVELOPE_KEY}:
+            raise PermissionError("A group message must carry exactly one shared envelope.")
+        if event.group_epoch is None:
+            raise PermissionError("A group message must name its membership epoch.")
+        if event.group_epoch != (chat.membership_epoch or 0):
+            raise StaleGroupEpoch(
+                "This group's membership changed. Wait for the new sender key, then resend."
+            )
+        return event.group_epoch
+
+    if GROUP_ENVELOPE_KEY in event.envelopes or event.group_epoch is not None:
+        raise PermissionError("A direct message cannot use group envelopes.")
+    return None
+
+
 async def persist_chat_message(
     session: AsyncSession, event: ChatMessageEvent
 ) -> Message:
@@ -248,6 +335,21 @@ async def persist_chat_message(
 
     if not event.envelopes:
         raise PermissionError("A message must carry at least one envelope.")
+
+    # A resend of something already stored is acknowledged as-is, before the epoch is
+    # considered: the original was accepted under the epoch that was current then, and
+    # replaying the ack must not turn into an error (or a second, different ciphertext).
+    already_stored = await session.scalar(
+        select(Message).where(
+            Message.chat_id == event.chat_id,
+            Message.client_message_id == str(event.client_message_id),
+            Message.sender_id == event.sender_id,
+        )
+    )
+    if already_stored is not None:
+        return already_stored
+
+    group_epoch = await _validate_message_shape(session, event)
 
     sender_device = None
     if event.sender_device_id:
@@ -270,6 +372,7 @@ async def persist_chat_message(
         sender_device_id=sender_device.id if sender_device else None,
         client_message_id=str(event.client_message_id),
         is_media=event.is_media,
+        group_epoch=group_epoch,
         # Server-stamped. The client's own clock is not trusted for ordering: a skewed
         # or hostile clock could otherwise insert messages anywhere in history.
         sent_at=_naive_utc_now(),
@@ -501,6 +604,7 @@ async def get_bootstrap_data(session: AsyncSession, viewer: User) -> BootstrapRe
                 type=chat.type.value,
                 kind="room" if is_group else "direct",
                 member_count=len(members),
+                membership_epoch=chat.membership_epoch or 0,
                 summary=(str(len(members)) + " members") if is_group else "Direct message",
                 members=members,
             )
