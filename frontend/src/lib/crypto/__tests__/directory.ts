@@ -82,6 +82,27 @@ export class Directory {
     return { user_id: userId, devices: bundles };
   }
 
+  /**
+   * A reinstall, as the server sees it: the same device row now carries a different
+   * installation's keys. `fromRowId` is the new installation's registration, which is
+   * folded into `intoRowId` and removed.
+   */
+  replaceDevice(userId: string, intoRowId: string, fromRowId: string): void {
+    const devices = this.devices.get(userId) ?? [];
+    const target = devices.find((device) => device.deviceRowId === intoRowId);
+    const source = devices.find((device) => device.deviceRowId === fromRowId);
+    if (!target || !source) {
+      throw new Error('Unknown device row');
+    }
+    target.identityKey = source.identityKey;
+    target.signedPreKey = source.signedPreKey;
+    target.oneTimePreKeys = [...source.oneTimePreKeys];
+    this.devices.set(
+      userId,
+      devices.filter((device) => device.deviceRowId !== fromRowId),
+    );
+  }
+
   deviceRowIds(userId: string): string[] {
     return (this.devices.get(userId) ?? []).map((device) => device.deviceRowId);
   }
