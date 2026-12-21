@@ -19,6 +19,7 @@ from app.schemas.chat import (
     DemoUserProfile,
     PresenceEvent,
     SenderKeyEvent,
+    SenderKeyRequestEvent,
     TypingEvent,
     WebRTCSignalEvent,
 )
@@ -263,14 +264,19 @@ async def bump_membership_epoch(session: AsyncSession, chat_id: UUID) -> int:
     return int(epoch)
 
 
-async def validate_sender_key_event(session: AsyncSession, event: SenderKeyEvent) -> None:
+async def validate_sender_key_event(
+    session: AsyncSession, event: SenderKeyEvent | SenderKeyRequestEvent
+) -> None:
     """
     A distribution is only meaningful inside one group epoch.
 
     Both ends must be current members, the chat must be a group, and the epoch must be
     the group's present one. None of this needs the key material, which the server never
-    sees.
+    sees. Key requests are held to the same rules: they are the same exchange, run in
+    reverse.
     """
+    if event.sender_id == event.target_id:
+        raise PermissionError("A sender key cannot be addressed to yourself.")
     await ensure_directed_delivery_allowed(
         session,
         chat_id=event.chat_id,

@@ -16,11 +16,13 @@ from app.schemas.chat import (
     ChatMessageEvent,
     ErrorEvent,
     SenderKeyEvent,
+    SenderKeyRequestEvent,
     TypingEvent,
     WebRTCSignalEvent,
     realtime_event_adapter,
 )
 from app.services.chat import (
+    StaleGroupEpoch,
     build_presence_events,
     chat_member_ids,
     envelopes_for_message,
@@ -32,6 +34,12 @@ from app.services.chat import (
 )
 
 router = APIRouter()
+
+
+def _error_for(exc: PermissionError) -> dict:
+    """An error event, with a machine-readable code where the client can act on it."""
+    code = "stale_group_epoch" if isinstance(exc, StaleGroupEpoch) else None
+    return ErrorEvent(detail=str(exc), code=code).model_dump()
 
 # Rate limiter will be initialized per request to avoid startup issues
 rate_limiter = None
@@ -107,9 +115,7 @@ async def websocket_endpoint(
                     try:
                         stored_message = await persist_chat_message(session, event)
                     except PermissionError as exc:
-                        await manager.send_to_socket(
-                            websocket, ErrorEvent(detail=str(exc)).model_dump()
-                        )
+                        await manager.send_to_socket(websocket, _error_for(exc))
                         continue
 
                     # Everyone in the chat, sender included: the echo carries the
@@ -162,16 +168,27 @@ async def websocket_endpoint(
                 await manager.publish(event.model_dump(mode="json"), recipients)
                 continue
 
-            if isinstance(event, SenderKeyEvent):
-                # Group key setup, addressed to one member. Relayed, never stored: the
-                # payload is key material, and the server has no reason to keep it.
+            if isinstance(event, (SenderKeyEvent, SenderKeyRequestEvent)):
+                # Group key setup, and requests for it, each addressed to one member.
+                # Relayed, never stored: a distribution is key material, and the server
+                # has no reason to keep it; a request is only a prompt.
+                allowed = (
+                    await rate_limiter.can_send_key_request(user_id_str)
+                    if isinstance(event, SenderKeyRequestEvent)
+                    else await rate_limiter.can_send_key_event(user_id_str)
+                )
+                if not allowed:
+                    await manager.send_to_socket(
+                        websocket,
+                        ErrorEvent(detail="Too many key exchange messages. Slow down.").model_dump(),
+                    )
+                    continue
+
                 async with SessionLocal() as session:
                     try:
                         await validate_sender_key_event(session, event)
                     except PermissionError as exc:
-                        await manager.send_to_socket(
-                            websocket, ErrorEvent(detail=str(exc)).model_dump()
-                        )
+                        await manager.send_to_socket(websocket, _error_for(exc))
                         continue
 
                     sender_device = None

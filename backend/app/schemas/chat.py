@@ -100,6 +100,30 @@ class SenderKeyEvent(BaseModel):
     sent_at: datetime | None = None
 
 
+class SenderKeyRequestEvent(BaseModel):
+    """
+    "I am missing your sender key for this group epoch; please send it again."
+
+    Carries no key material, so it travels in the clear like a typing indicator. The
+    server only checks that both ends are current members of a group and that the epoch
+    is the group's present one. What happens next is the target's decision: it answers
+    over its pairwise session, to the requester's devices, or it does not answer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["sender_key_request"]
+    chat_id: UUID
+    # The member asking. Checked against the socket user like every other event.
+    sender_id: UUID
+    sender_device_id: str | None = None
+    sender_device_row_id: str | None = None
+    # The member being asked to send their key again.
+    target_id: UUID
+    group_epoch: int = Field(ge=0, le=MAX_EPOCH)
+    sent_at: datetime | None = None
+
+
 class MembershipChangedEvent(BaseModel):
     """
     Server to client only, so deliberately absent from `RealtimeEvent`: a client must
@@ -132,10 +156,13 @@ class ErrorEvent(BaseModel):
 
     type: Literal["error"] = "error"
     detail: str
+    # Machine-readable, so a client does not have to match on the wording of `detail`.
+    # Currently: "stale_group_epoch".
+    code: str | None = None
 
 
 RealtimeEvent = Annotated[
-    ChatMessageEvent | WebRTCSignalEvent | TypingEvent | SenderKeyEvent,
+    ChatMessageEvent | WebRTCSignalEvent | TypingEvent | SenderKeyEvent | SenderKeyRequestEvent,
     Field(discriminator="type"),
 ]
 realtime_event_adapter = TypeAdapter(RealtimeEvent)

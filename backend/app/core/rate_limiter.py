@@ -20,8 +20,9 @@ class RedisRateLimiter:
         self.window_size = settings.auth_rate_limit_window_seconds
         self.max_requests = settings.auth_rate_limit_attempts
     
-    async def is_allowed(self, key: str) -> bool:
+    async def is_allowed(self, key: str, max_requests: int | None = None) -> bool:
         """Check if the key is allowed to make a request."""
+        limit = max_requests or self.max_requests
         try:
             current_time = int(time.time())
             window_start = current_time - self.window_size
@@ -32,7 +33,7 @@ class RedisRateLimiter:
             # Count current requests
             request_count = await self.redis.zcard(key)
             
-            if request_count >= self.max_requests:
+            if request_count >= limit:
                 return False
             
             # Add current request
@@ -55,7 +56,7 @@ class InMemoryRateLimiter:
         self.window_size = settings.auth_rate_limit_window_seconds
         self.max_requests = settings.auth_rate_limit_attempts
     
-    async def is_allowed(self, key: str) -> bool:
+    async def is_allowed(self, key: str, max_requests: int | None = None) -> bool:
         """Check if the key is allowed to make a request.
 
         Async to match RedisRateLimiter — WebSocketRateLimiter awaits whichever
@@ -69,7 +70,7 @@ class InMemoryRateLimiter:
             self.requests[key].popleft()
         
         # Check if under limit
-        if len(self.requests[key]) >= self.max_requests:
+        if len(self.requests[key]) >= (max_requests or self.max_requests):
             return False
         
         # Add current request
@@ -91,6 +92,19 @@ class WebSocketRateLimiter:
         key = f"ws:messages:{user_id}"
         return await self.limiter.is_allowed(key)
     
+    async def can_send_key_event(self, user_id: str) -> bool:
+        """
+        Sender key distributions (240 per minute) and requests (60 per minute).
+
+        Much looser than the shared default because one membership change legitimately
+        fans out one distribution per recipient device, but not unbounded: this relay
+        otherwise forwards whatever a member sends to any other member.
+        """
+        return await self.limiter.is_allowed(f"ws:sender_key:{user_id}", max_requests=240)
+
+    async def can_send_key_request(self, user_id: str) -> bool:
+        return await self.limiter.is_allowed(f"ws:sender_key_request:{user_id}", max_requests=60)
+
     async def can_connect(self, ip_address: str) -> bool:
         """Check if IP can establish WebSocket connection (10 connections per minute)."""
         key = f"ws:connect:{ip_address}"
