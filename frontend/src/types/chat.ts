@@ -204,9 +204,26 @@ export type MembershipChangedEvent = {
   membership_epoch: number;
 };
 
+/**
+ * "Please send me your sender key for this group epoch again." Carries no key material;
+ * the answer comes back as an ordinary `sender_key` event.
+ */
+export type SenderKeyRequestEvent = {
+  type: 'sender_key_request';
+  chat_id: string;
+  sender_id: string;
+  sender_device_id?: string;
+  sender_device_row_id?: string | null;
+  target_id: string;
+  group_epoch: number;
+  sent_at?: string;
+};
+
 export type ErrorEvent = {
   type: 'error';
   detail: string;
+  /** Machine-readable cause, where the client can act on it. */
+  code?: 'stale_group_epoch' | string;
 };
 
 export type RealtimeEvent =
@@ -214,6 +231,7 @@ export type RealtimeEvent =
   | TypingEvent
   | PresenceEvent
   | SenderKeyEvent
+  | SenderKeyRequestEvent
   | MembershipChangedEvent
   | WebRtcSignalEvent
   | ErrorEvent;
@@ -232,6 +250,15 @@ export type DisplayMessage = {
   replyTo?: ReplyRef;
   sentAt: string;
   state: 'sending' | 'sent' | 'failed';
+  /**
+   * Why a failed message has no text, so the UI can say something true.
+   *
+   * - `awaiting_key`: we asked the sender for their group key and are waiting;
+   * - `key_unavailable`: no key is coming (we gave up asking, or the message predates the
+   *   key we hold), so the message cannot be read on this device;
+   * - `undecryptable`: the ciphertext did not authenticate, or is not for this device.
+   */
+  failure?: 'awaiting_key' | 'key_unavailable' | 'undecryptable';
 };
 
 export type BootstrapUser = {

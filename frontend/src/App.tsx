@@ -48,7 +48,8 @@ import {
   bootstrapIdentity,
   replenishOneTimePreKeys,
 } from './lib/crypto/session';
-import { GroupSessionManager, decodeDistribution } from './lib/crypto/groups';
+import { GroupSessionManager, MissingSenderKey, decodeDistribution } from './lib/crypto/groups';
+import { RekeyTracker, ResponseThrottle } from './lib/crypto/rekey';
 import {
   buildReactionTallies,
   belongsToActiveChat,
@@ -95,6 +96,7 @@ import type {
   RealtimeEvent,
   MembershipChangedEvent,
   SenderKeyEvent,
+  SenderKeyRequestEvent,
   ReplyRef,
   WebRtcSignalEvent,
 } from './types/chat';
@@ -174,6 +176,19 @@ const App = () => {
   const acceptSenderKeyRef = useRef<((event: SenderKeyEvent) => Promise<void>) | null>(null);
   const membershipChangedRef = useRef<((event: MembershipChangedEvent) => Promise<void>) | null>(
     null,
+  );
+  const keyRequestRef = useRef<((event: SenderKeyRequestEvent) => Promise<void>) | null>(null);
+  const missingKeyRef = useRef<
+    ((error: MissingSenderKey, record: ChatMessageEvent | ChatMessageRecord) => NonNullable<DisplayMessage['failure']>) | null
+  >(null);
+  const staleEpochRef = useRef<(() => void) | null>(null);
+  const bootstrapRef = useRef<BootstrapResponse | null>(null);
+  // Policy objects, not state: nothing renders from them.
+  const [rekeyTracker] = useState(() => new RekeyTracker());
+  const [responseThrottle] = useState(() => new ResponseThrottle());
+  /** Messages waiting on a sender key, so they can be retried the moment it arrives. */
+  const awaitingKeyRef = useRef(
+    new Map<string, { record: ChatMessageEvent | ChatMessageRecord; epoch: number }>(),
   );
 
   const currentUser = useMemo(
@@ -347,6 +362,11 @@ const App = () => {
         return;
       }
 
+      if (message.type === 'sender_key_request') {
+        void keyRequestRef.current?.(message);
+        return;
+      }
+
       if (message.type === 'sender_key') {
         // Group key setup. It is for whichever group it names, not necessarily the one on
         // screen, so it is handled before the active-chat guard below.
@@ -410,6 +430,12 @@ const App = () => {
       }
 
       if (message.type === 'error') {
+        if (message.code === 'stale_group_epoch') {
+          // Not a dead end: refresh the group and rotate, then the message can be resent.
+          staleEpochRef.current?.();
+          pushToast('This group just changed. Your message was not sent; try again in a moment.');
+          return;
+        }
         pushToast(message.detail);
       }
     },
@@ -615,6 +641,7 @@ const App = () => {
               body: '',
               sentAt: record.sent_at ?? new Date().toISOString(),
               state: 'failed',
+              failure: 'undecryptable',
             },
           };
         }
@@ -651,6 +678,13 @@ const App = () => {
           throw error;
         }
 
+        // Say why. A missing group key is recoverable and is being asked for; anything
+        // else is a ciphertext that did not authenticate. Neither is shown as text.
+        const failure: NonNullable<DisplayMessage['failure']> =
+          error instanceof MissingSenderKey
+            ? (missingKeyRef.current?.(error, record) ?? 'awaiting_key')
+            : 'undecryptable';
+
         const clientMessageId = record.client_message_id;
         return {
           kind: 'message',
@@ -662,6 +696,7 @@ const App = () => {
             body: '',
             sentAt: record.sent_at ?? new Date().toISOString(),
             state: 'failed',
+            failure,
           },
         };
       }
@@ -719,13 +754,36 @@ const App = () => {
           authenticatedSenderId: event.sender_id,
           memberIds,
         });
+
+        // The key we were waiting for: stop asking, and retry what was waiting on it.
+        rekeyTracker.resolve({
+          groupId: event.chat_id,
+          senderId: event.sender_id,
+          epoch: event.group_epoch,
+        });
+        const waiting = [...awaitingKeyRef.current.entries()].filter(
+          ([, entry]) =>
+            entry.record.chat_id === event.chat_id &&
+            entry.record.sender_id === event.sender_id &&
+            entry.epoch === event.group_epoch &&
+            entry.record.chat_id === activeChatIdRef.current,
+        );
+        for (const [id, entry] of waiting) {
+          awaitingKeyRef.current.delete(id);
+          const result = await decryptEnvelopeRef.current?.(entry.record);
+          if (result?.kind === 'message') {
+            setMessages((previous) => mergeMessages(previous, result.message));
+          } else if (result?.kind === 'reaction') {
+            setReactions((previous) => mergeReactions(previous, result.reaction));
+          }
+        }
       } catch (error) {
         // Nothing to show the user: this is key setup, not conversation. Log it so a
         // rejected distribution is diagnosable rather than silent.
         console.warn('Rejected a sender key distribution.', error);
       }
     },
-    [authToken, bootstrap, groupManager, sessionManager],
+    [authToken, bootstrap, groupManager, rekeyTracker, sessionManager],
   );
 
   /**
@@ -777,11 +835,135 @@ const App = () => {
     [authToken, currentUser, deviceId, groupManager, sendMessage],
   );
 
+  /**
+   * A message could not be read for want of a sender key. Ask for it, within limits.
+   *
+   * Only the group's *current* epoch can be asked for: the server refuses requests for
+   * any other, and a message from an earlier epoch needs a key we were never given. The
+   * returned reason is what the bubble says.
+   */
+  const handleMissingKey = useCallback(
+    (
+      error: MissingSenderKey,
+      record: ChatMessageEvent | ChatMessageRecord,
+    ): NonNullable<DisplayMessage['failure']> => {
+      const chat = bootstrapRef.current?.chats.find((candidate) => candidate.id === error.groupId);
+      if (!currentUserId || !chat || chat.kind !== 'room' || error.epoch !== chat.membership_epoch) {
+        return 'key_unavailable';
+      }
+
+      // Remember it so it can be retried when the key arrives. Bounded: oldest dropped.
+      const waiting = awaitingKeyRef.current;
+      waiting.delete(record.client_message_id);
+      waiting.set(record.client_message_id, { record, epoch: error.epoch });
+      while (waiting.size > 200) {
+        const oldest = waiting.keys().next().value;
+        if (oldest === undefined) break;
+        waiting.delete(oldest);
+      }
+
+      const key = { groupId: error.groupId, senderId: error.senderId, epoch: error.epoch };
+      const decision = rekeyTracker.noteMissing(key);
+      if (decision === 'request') {
+        const sent = sendMessage({
+          type: 'sender_key_request',
+          chat_id: error.groupId,
+          sender_id: currentUserId,
+          sender_device_id: deviceId ?? undefined,
+          target_id: error.senderId,
+          group_epoch: error.epoch,
+          sent_at: new Date().toISOString(),
+        });
+        if (!sent) {
+          // Not actually asked. Forget the attempt so a later message tries again.
+          rekeyTracker.resolve(key);
+        }
+      }
+      return decision === 'stalled' ? 'key_unavailable' : 'awaiting_key';
+    },
+    [currentUserId, deviceId, rekeyTracker, sendMessage],
+  );
+
+  /**
+   * Someone asked us for our sender key again. We answer only if they are a current
+   * member of the group *now*, per the server, and only for the group's current epoch;
+   * the answer goes over their pairwise sessions like any other distribution.
+   */
+  const handleKeyRequest = useCallback(
+    async (event: SenderKeyRequestEvent) => {
+      if (!groupManager || !currentUser || !authToken || event.target_id !== currentUser.id) {
+        return;
+      }
+      if (!responseThrottle.allow(event.sender_id, event.chat_id, event.group_epoch)) {
+        return;
+      }
+
+      try {
+        const fresh = await fetchBootstrap(apiUrl, authToken);
+        setBootstrap(fresh);
+
+        const chat = fresh.chats.find((candidate) => candidate.id === event.chat_id);
+        const isMember = chat?.members.some((member) => member.user_id === event.sender_id);
+        if (!chat || chat.kind !== 'room' || !isMember || chat.membership_epoch !== event.group_epoch) {
+          return;
+        }
+
+        let distributions = await groupManager.distributeTo(chat.id, chat.membership_epoch, event.sender_id);
+        if (distributions.length === 0) {
+          // We have no chain for this epoch yet: starting it hands it to everyone.
+          distributions = await groupManager.startEpoch(
+            chat.id,
+            chat.membership_epoch,
+            chat.members.map((member) => member.user_id),
+          );
+        }
+
+        for (const distribution of distributions) {
+          sendMessage({
+            type: 'sender_key',
+            chat_id: chat.id,
+            sender_id: currentUser.id,
+            sender_device_id: deviceId ?? undefined,
+            target_id: distribution.userId,
+            group_epoch: chat.membership_epoch,
+            ciphertext: distribution.ciphertext,
+            sent_at: new Date().toISOString(),
+          });
+        }
+      } catch (error) {
+        console.warn('Could not answer a sender key request.', error);
+      }
+    },
+    [authToken, currentUser, deviceId, groupManager, responseThrottle, sendMessage],
+  );
+
   useEffect(() => {
+    bootstrapRef.current = bootstrap;
     decryptEnvelopeRef.current = decryptEnvelope;
     acceptSenderKeyRef.current = acceptSenderKey;
     membershipChangedRef.current = handleMembershipChanged;
-  }, [acceptSenderKey, decryptEnvelope, handleMembershipChanged]);
+    keyRequestRef.current = handleKeyRequest;
+    missingKeyRef.current = handleMissingKey;
+    staleEpochRef.current = () => {
+      // The server refused traffic keyed for an old membership: the group changed under
+      // us. Re-read it and start the current epoch's chain, then the user can resend.
+      if (activeChatId) {
+        void handleMembershipChanged({
+          type: 'membership_changed',
+          chat_id: activeChatId,
+          membership_epoch: 0,
+        });
+      }
+    };
+  }, [
+    acceptSenderKey,
+    activeChatId,
+    bootstrap,
+    decryptEnvelope,
+    handleKeyRequest,
+    handleMembershipChanged,
+    handleMissingKey,
+  ]);
 
   /**
    * Decrypt whatever history we hold. Re-runs once the session is ready, so messages
