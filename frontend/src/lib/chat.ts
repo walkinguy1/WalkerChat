@@ -346,6 +346,16 @@ export const mergeMessages = (
     );
   }
 
+  // A message we could already read must never be replaced by a failed read of itself.
+  // Deliveries are not exactly-once: a reconnect or a history load can present the same
+  // event again, and a second decrypt of a consumed message necessarily fails. Letting
+  // that failure overwrite the readable copy would turn a delivered message into an
+  // error bubble. A failed message may still be replaced, which is how a retry succeeds.
+  const existing = previousMessages[existingIndex];
+  if (incomingMessage.state === 'failed' && existing.state !== 'failed') {
+    return previousMessages;
+  }
+
   return previousMessages.map((message, index) =>
     index === existingIndex ? incomingMessage : message,
   );

@@ -183,3 +183,54 @@ describe('groupEpochOf', () => {
     expect(groupEpochOf({ kind: 'direct', membership_epoch: 0 })).toBeUndefined();
   });
 });
+
+describe('duplicate and reordered deliveries', () => {
+  const readable: DisplayMessage = {
+    id: 'srv-1',
+    clientMessageId: 'c1',
+    serverMessageId: 'srv-1',
+    senderId: 'alice',
+    body: 'hello',
+    sentAt: '2026-12-20T10:00:00Z',
+    state: 'sent',
+  };
+  const failedRead: DisplayMessage = { ...readable, body: '', state: 'failed', failure: 'undecryptable' };
+
+  it('does not let a failed second read replace a message that was already readable', () => {
+    // The second decrypt of a consumed message always fails; it must not erase the first.
+    const merged = mergeMessages([readable], failedRead);
+
+    expect(merged).toEqual([readable]);
+  });
+
+  it('holds when the duplicate matches on the client id alone', () => {
+    const noServerId = { ...failedRead, serverMessageId: undefined };
+
+    expect(mergeMessages([{ ...readable, serverMessageId: undefined }], noServerId)[0].body).toBe(
+      'hello',
+    );
+  });
+
+  it('still lets a readable message replace a failed one, so a retry can succeed', () => {
+    const merged = mergeMessages([failedRead], readable);
+
+    expect(merged).toEqual([readable]);
+  });
+
+  it('keeps one copy however many times the same readable event arrives', () => {
+    let state: DisplayMessage[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      state = mergeMessages(state, readable);
+    }
+
+    expect(state).toHaveLength(1);
+  });
+
+  it('orders reordered arrivals by send time', () => {
+    const later = { ...readable, id: 'srv-2', serverMessageId: 'srv-2', clientMessageId: 'c2', sentAt: '2026-12-20T10:05:00Z', body: 'second' };
+
+    const merged = mergeMessages(mergeMessages([], later), readable);
+
+    expect(merged.map((message) => message.body)).toEqual(['hello', 'second']);
+  });
+});
