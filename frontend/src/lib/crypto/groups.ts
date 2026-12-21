@@ -346,6 +346,31 @@ export class GroupSessionManager {
     }));
   }
 
+  /**
+   * Re-send our chain for `epoch` to one member who asked for it.
+   *
+   * Used to answer a key request. It sends the chain as it is *now*, so the requester
+   * can read what we send from here on, not what we sent before; history they missed
+   * stays unreadable to them. Returns nothing if we have no chain of our own for that
+   * epoch (we never redistribute a chain someone else owns), in which case the caller
+   * should start the epoch instead.
+   */
+  distributeTo(groupId: string, epoch: number, userId: string): Promise<PendingDistribution[]> {
+    const scope = senderKeyScope(groupId, epoch);
+    return this.enqueue(groupId, () => this.store.withExclusiveLock(`group:${groupId}`, async () => {
+      if (userId === this.selfId) {
+        return [];
+      }
+      const state = await this.store.loadSenderKey(scope, this.selfId);
+      // Only a chain we own has a signing private key. Anything else is a chain we were
+      // *given*, and handing it on would let us vouch for someone else's key.
+      if (!state?.signingPrivateKey) {
+        return [];
+      }
+      return this.buildDistributions(state, [userId]);
+    }));
+  }
+
   /** Forget every chain for a group, in every epoch, for example when we leave it. */
   async forget(groupId: string): Promise<void> {
     await this.store.withExclusiveLock(`group:${groupId}`, () =>

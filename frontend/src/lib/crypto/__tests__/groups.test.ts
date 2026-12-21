@@ -11,7 +11,7 @@ import {
   encodeDistribution,
 } from '../groups';
 import { DecryptionFailure, SessionManager, bootstrapIdentity } from '../session';
-import { buildDistribution, createSenderKey } from '../senderKey';
+import { acceptDistribution, buildDistribution, createSenderKey } from '../senderKey';
 import { toBase64, utf8 } from '../primitives';
 import { CryptoStore } from '../store';
 import { Directory } from './directory';
@@ -459,6 +459,77 @@ describe('membership epochs', () => {
     await expect(bob.groups.decrypt(GROUP, 1, 'alice', first)).rejects.toThrow(DecryptionFailure);
     const second = await send(alice, 1, roster, 'two');
     expect(await bob.groups.decrypt(GROUP, 1, 'alice', second)).toBe('two');
+
+    alice.close();
+    bob.close();
+  });
+
+  it('re-sends our chain to one member at its current position', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+    const carol = await Member.create('carol', directory);
+    const roster = ['alice', 'bob', 'carol'];
+    const from = { userId: 'alice', deviceRowId: alice.deviceRowId };
+
+    await alice.groups.startEpoch(GROUP, 1, roster); // Bob and Carol both miss it.
+    const early = await send(alice, 1, roster, 'sent before bob asked');
+
+    const answer = await alice.groups.distributeTo(GROUP, 1, 'bob');
+    expect(answer.map((entry) => entry.userId)).toEqual(['bob']);
+    await bob.receiveDistribution(from, answer[0].ciphertext, roster, 1);
+
+    // From here on Bob can read; what came before his resync is not recoverable.
+    const next = await send(alice, 1, roster, 'sent after the resync');
+    expect(await bob.groups.decrypt(GROUP, 1, 'alice', next)).toBe('sent after the resync');
+    await expect(bob.groups.decrypt(GROUP, 1, 'alice', early)).rejects.toThrow(DecryptionFailure);
+    // Carol was not asked for and received nothing.
+    await expect(carol.groups.decrypt(GROUP, 1, 'alice', next)).rejects.toThrow(MissingSenderKey);
+
+    [alice, bob, carol].forEach((member) => member.close());
+  });
+
+  it('has nothing to re-send before it has a chain of its own for that epoch', async () => {
+    const alice = await Member.create('alice', directory);
+
+    expect(await alice.groups.distributeTo(GROUP, 1, 'bob')).toEqual([]);
+
+    alice.close();
+  });
+
+  it('never re-distributes a chain it was merely given', async () => {
+    const alice = await Member.create('alice', directory);
+    const bob = await Member.create('bob', directory);
+    const carol = await Member.create('carol', directory);
+    const roster = ['alice', 'bob', 'carol'];
+
+    const [toBob] = await alice.groups.startEpoch(GROUP, 1, roster);
+    await bob.receiveDistribution(
+      { userId: 'alice', deviceRowId: alice.deviceRowId },
+      toBob.ciphertext,
+      roster,
+      1,
+    );
+
+    // Bob holds Alice's chain but not as its owner, so he cannot pass it on as his own.
+    expect(await bob.groups.distributeTo(GROUP, 1, 'carol')).toEqual([]);
+    // And nobody is asked to send their key to themselves.
+    expect(await alice.groups.distributeTo(GROUP, 1, 'alice')).toEqual([]);
+
+    [alice, bob, carol].forEach((member) => member.close());
+  });
+
+  it('refuses to re-send a receive-only chain even if one is stored under our own id', async () => {
+    const alice = await Member.create('alice', directory); // so there is a device to send to
+    const bob = await Member.create('bob', directory);
+    const scope = senderKeyScope(GROUP, 1);
+
+    // A chain with no signing private key is one we were *given*. If one ever sat under our
+    // own id, handing it on would let us vouch for a key we do not own.
+    await bob.store.saveSenderKey(
+      acceptDistribution(buildDistribution(createSenderKey(scope, 'bob'))),
+    );
+
+    expect(await bob.groups.distributeTo(GROUP, 1, 'alice')).toEqual([]);
 
     alice.close();
     bob.close();
