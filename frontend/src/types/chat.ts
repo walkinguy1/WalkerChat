@@ -194,6 +194,16 @@ export type WebRtcSignalEvent = {
   sent_at?: string;
 };
 
+/**
+ * Server to client only: the group moved to a new membership epoch, so members must
+ * rotate their sender keys. Never sent by a client; the server refuses it.
+ */
+export type MembershipChangedEvent = {
+  type: 'membership_changed';
+  chat_id: string;
+  membership_epoch: number;
+};
+
 export type ErrorEvent = {
   type: 'error';
   detail: string;
@@ -204,6 +214,7 @@ export type RealtimeEvent =
   | TypingEvent
   | PresenceEvent
   | SenderKeyEvent
+  | MembershipChangedEvent
   | WebRtcSignalEvent
   | ErrorEvent;
 

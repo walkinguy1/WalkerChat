@@ -93,6 +93,7 @@ import type {
   AttachmentDescriptor,
   ReactionEvent,
   RealtimeEvent,
+  MembershipChangedEvent,
   SenderKeyEvent,
   ReplyRef,
   WebRtcSignalEvent,
@@ -171,6 +172,9 @@ const App = () => {
     >) | null
   >(null);
   const acceptSenderKeyRef = useRef<((event: SenderKeyEvent) => Promise<void>) | null>(null);
+  const membershipChangedRef = useRef<((event: MembershipChangedEvent) => Promise<void>) | null>(
+    null,
+  );
 
   const currentUser = useMemo(
     () => bootstrap?.users.find((user) => user.id === selectedUserId) ?? null,
@@ -328,6 +332,11 @@ const App = () => {
       // still rings while chat state is settling.
       if (message.type.startsWith('webrtc_')) {
         handleSignalRef.current?.(message as WebRtcSignalEvent);
+        return;
+      }
+
+      if (message.type === 'membership_changed') {
+        void membershipChangedRef.current?.(message);
         return;
       }
 
@@ -615,6 +624,8 @@ const App = () => {
         if (activeChat?.kind === 'room' && groupManager) {
           plaintext = await groupManager.decrypt(
             activeChat.id,
+            // A null epoch is a message stored before epochs existed: the original format.
+            record.group_epoch ?? 0,
             record.sender_id,
             ciphertext ?? '',
           );
@@ -694,6 +705,8 @@ const App = () => {
 
         await groupManager.acceptDistribution(distribution, {
           groupId: event.chat_id,
+          // The server only relays a distribution whose epoch is the group's current one.
+          epoch: event.group_epoch,
           // The relay verified event.sender_id against the socket user, and the pairwise
           // session just proved that user holds the ratchet that decrypted this.
           authenticatedSenderId: event.sender_id,
@@ -708,10 +721,60 @@ const App = () => {
     [authToken, bootstrap, groupManager, sessionManager],
   );
 
+  /**
+   * The group moved to a new epoch: start our chain for it and hand it to the current
+   * members, over their pairwise sessions.
+   *
+   * The roster is re-read from the server first. The one we hold predates the change, and
+   * distributing to it would hand the new key to someone who was just removed (the relay
+   * would refuse it, but the right fix is not to try).
+   */
+  const handleMembershipChanged = useCallback(
+    async (event: MembershipChangedEvent) => {
+      if (!groupManager || !currentUser || !authToken) {
+        return;
+      }
+
+      try {
+        const fresh = await fetchBootstrap(apiUrl, authToken);
+        setBootstrap(fresh);
+
+        const chat = fresh.chats.find((candidate) => candidate.id === event.chat_id);
+        if (!chat || chat.kind !== 'room') {
+          return;
+        }
+
+        const distributions = await groupManager.startEpoch(
+          chat.id,
+          chat.membership_epoch,
+          chat.members.map((member) => member.user_id),
+        );
+        for (const distribution of distributions) {
+          sendMessage({
+            type: 'sender_key',
+            chat_id: chat.id,
+            sender_id: currentUser.id,
+            sender_device_id: deviceId ?? undefined,
+            target_id: distribution.userId,
+            group_epoch: chat.membership_epoch,
+            ciphertext: distribution.ciphertext,
+            sent_at: new Date().toISOString(),
+          });
+        }
+      } catch (error) {
+        // Not fatal: the first send in the new epoch starts the chain on demand, and the
+        // server refuses group traffic until the epochs agree.
+        console.warn('Could not rotate the group sender key.', error);
+      }
+    },
+    [authToken, currentUser, deviceId, groupManager, sendMessage],
+  );
+
   useEffect(() => {
     decryptEnvelopeRef.current = decryptEnvelope;
     acceptSenderKeyRef.current = acceptSenderKey;
-  }, [acceptSenderKey, decryptEnvelope]);
+    membershipChangedRef.current = handleMembershipChanged;
+  }, [acceptSenderKey, decryptEnvelope, handleMembershipChanged]);
 
   /**
    * Decrypt whatever history we hold. Re-runs once the session is ready, so messages
@@ -1175,6 +1238,7 @@ const App = () => {
         const memberIds = activeChat.members.map((member) => member.user_id);
         const { message, distributions } = await groupManager.encrypt(
           activeChat.id,
+          activeChat.membership_epoch,
           memberIds,
           plaintext,
         );
