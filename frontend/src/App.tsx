@@ -306,6 +306,13 @@ const App = () => {
     [activeChatId, bootstrap],
   );
 
+  // Primitives for callbacks that must not be recreated when the bootstrap is refreshed.
+  // A refresh makes new `activeChat` and `currentUser` objects; a callback that depended on
+  // them would change identity, and the history effect would then decrypt every stored
+  // message a second time, which fails for anything already consumed.
+  const currentUserId = currentUser?.id ?? null;
+  const activeChatKind = activeChat?.kind ?? null;
+
   const peer = useMemo(() => {
     if (!activeChat || !currentUser) return null;
     return activeChat.members.find((member) => member.user_id !== currentUser.id) ?? null;
@@ -589,7 +596,7 @@ const App = () => {
 
       // Our own messages are unreadable from the ciphertext by design, so they come
       // from the local sent log instead.
-      if (currentUser && record.sender_id === currentUser.id) {
+      if (currentUserId && record.sender_id === currentUserId) {
         const clientMessageId = record.client_message_id;
         const ownPlaintext = clientMessageId
           ? await cryptoStore?.loadOutgoingMessage(clientMessageId)
@@ -621,9 +628,9 @@ const App = () => {
         // Group messages ride a sender key chain, keyed by sender account. Direct
         // messages ride the pairwise ratchet, keyed by sender *device*.
         let plaintext: string;
-        if (activeChat?.kind === 'room' && groupManager) {
+        if (activeChatKind === 'room' && activeChatId && groupManager) {
           plaintext = await groupManager.decrypt(
-            activeChat.id,
+            activeChatId,
             // A null epoch is a message stored before epochs existed: the original format.
             record.group_epoch ?? 0,
             record.sender_id,
@@ -659,7 +666,7 @@ const App = () => {
         };
       }
     },
-    [activeChat, cryptoStore, currentUser, deviceRowId, groupManager, sessionManager],
+    [activeChatId, activeChatKind, cryptoStore, currentUserId, deviceRowId, groupManager, sessionManager],
   );
 
   /**
