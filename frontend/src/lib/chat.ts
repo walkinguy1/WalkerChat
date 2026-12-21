@@ -360,3 +360,32 @@ export const mergeMessages = (
     index === existingIndex ? incomingMessage : message,
   );
 };
+
+/**
+ * Pick the ciphertext in an envelope map that is meant for this device, or null.
+ *
+ * The rules are strict on purpose, because the map comes from the relay:
+ *
+ * - a direct message is only ever read from the entry addressed to *this* device. The
+ *   shared `*` entry is a group convention and is ignored here, so a relay cannot hand
+ *   a direct chat an envelope that was not made for this device;
+ * - a group message is only ever read from the shared `*` entry, never from a
+ *   per-device one;
+ * - an empty entry is no entry.
+ *
+ * Null means the message is not addressed to this device (for example it predates the
+ * device). The caller reports that; it does not attempt a decrypt of nothing.
+ */
+export const selectEnvelope = (
+  envelopes: Record<string, string>,
+  deviceRowId: string | null | undefined,
+  kind: 'room' | 'direct' | null,
+): string | null => {
+  let candidate: string | undefined;
+  if (kind === 'room') {
+    candidate = Object.hasOwn(envelopes, '*') ? envelopes['*'] : undefined;
+  } else if (kind === 'direct' && deviceRowId && deviceRowId !== '*') {
+    candidate = Object.hasOwn(envelopes, deviceRowId) ? envelopes[deviceRowId] : undefined;
+  }
+  return candidate ? candidate : null;
+};

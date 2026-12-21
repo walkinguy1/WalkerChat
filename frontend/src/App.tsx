@@ -59,6 +59,7 @@ import {
   encodeMessagePayload,
   encodeReactionPayload,
   groupEpochOf,
+  selectEnvelope,
   mergeMessages,
   mergeReactions,
   resolveEnvelope,
@@ -617,8 +618,7 @@ const App = () => {
       const ciphertext =
         'ciphertext' in record
           ? record.ciphertext
-          : ((deviceRowId ? record.envelopes[deviceRowId] : undefined) ??
-            record.envelopes['*']);
+          : (selectEnvelope(record.envelopes, deviceRowId, activeChatKind) ?? undefined);
 
       // Our own messages are unreadable from the ciphertext by design, so they come
       // from the local sent log instead.

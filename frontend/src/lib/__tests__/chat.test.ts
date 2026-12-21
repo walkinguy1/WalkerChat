@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, groupEpochOf, mergeMessages } from '../chat';
+import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, groupEpochOf, mergeMessages, selectEnvelope } from '../chat';
 import type { DisplayMessage } from '../../types/chat';
 
 const message = (overrides: Partial<DisplayMessage>): DisplayMessage => ({
@@ -232,5 +232,38 @@ describe('duplicate and reordered deliveries', () => {
     const merged = mergeMessages(mergeMessages([], later), readable);
 
     expect(merged.map((message) => message.body)).toEqual(['hello', 'second']);
+  });
+});
+
+describe('selectEnvelope', () => {
+  const envelopes = { 'device-1': 'for-device-1', 'device-2': 'for-device-2', '*': 'shared' };
+
+  it('reads a direct message only from the entry for this device', () => {
+    expect(selectEnvelope(envelopes, 'device-2', 'direct')).toBe('for-device-2');
+  });
+
+  it('does not fall back to the shared entry in a direct chat', () => {
+    expect(selectEnvelope({ '*': 'shared' }, 'device-1', 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, 'device-3', 'direct')).toBeNull();
+  });
+
+  it('reads a group message only from the shared entry', () => {
+    expect(selectEnvelope(envelopes, 'device-1', 'room')).toBe('shared');
+    expect(selectEnvelope({ 'device-1': 'per-device' }, 'device-1', 'room')).toBeNull();
+  });
+
+  it('treats a missing or empty entry, or an unknown chat, as not addressed to us', () => {
+    expect(selectEnvelope({ 'device-1': '' }, 'device-1', 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, null, 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, 'device-1', null)).toBeNull();
+  });
+
+  it('cannot be tricked into reading the shared entry by naming this device "*"', () => {
+    expect(selectEnvelope(envelopes, '*', 'direct')).toBeNull();
+  });
+
+  it('does not read inherited object properties as envelopes', () => {
+    expect(selectEnvelope({}, 'constructor', 'direct')).toBeNull();
+    expect(selectEnvelope({}, '__proto__', 'direct')).toBeNull();
   });
 });
