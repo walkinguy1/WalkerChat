@@ -18,10 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.api import chats as chats_api
 from app.models import Base, Chat, ChatMember, ChatType, Message, User
 from app.models.contact import Contact
+from app.api import ws as ws_api
+from app.core.rate_limiter import WebSocketRateLimiter
 from app.schemas.chat import (
     ChatMessageEvent,
+    ErrorEvent,
     MembershipChangedEvent,
     SenderKeyEvent,
+    SenderKeyRequestEvent,
     realtime_event_adapter,
 )
 from app.services import chat as chat_service
@@ -337,3 +341,114 @@ async def test_removal_announces_the_new_epoch_to_remaining_members_only(db, mon
     assert event["membership_epoch"] == 1
     assert recipients == {str(alice.id), str(bob.id)}
     assert str(carol.id) not in recipients
+
+
+# --- sender key requests (resync) -------------------------------------------------------
+
+
+def _request(chat: Chat, asker: User, target: User, epoch: int) -> SenderKeyRequestEvent:
+    return SenderKeyRequestEvent(
+        type="sender_key_request",
+        chat_id=chat.id,
+        sender_id=asker.id,
+        target_id=target.id,
+        group_epoch=epoch,
+    )
+
+
+async def test_key_request_at_current_epoch_is_allowed(db) -> None:
+    chat, (alice, bob) = await _group(db, "alice", "bob")
+    await validate_sender_key_event(db, _request(chat, bob, alice, 0))
+
+
+async def test_key_request_for_a_stale_epoch_is_refused(db) -> None:
+    chat, (alice, bob, carol) = await _group(db, "alice", "bob", "carol")
+    await remove_chat_member(db, chat=chat, user_id=carol.id)
+
+    with pytest.raises(StaleGroupEpoch):
+        await validate_sender_key_event(db, _request(chat, bob, alice, 0))
+
+
+async def test_removed_member_cannot_request_keys(db) -> None:
+    chat, (alice, _bob, carol) = await _group(db, "alice", "bob", "carol")
+    await remove_chat_member(db, chat=chat, user_id=carol.id)
+
+    with pytest.raises(PermissionError, match="not a member"):
+        await validate_sender_key_event(db, _request(chat, carol, alice, 1))
+
+
+async def test_nobody_can_request_a_key_from_a_removed_member(db) -> None:
+    chat, (alice, _bob, carol) = await _group(db, "alice", "bob", "carol")
+    await remove_chat_member(db, chat=chat, user_id=carol.id)
+
+    with pytest.raises(PermissionError, match="not a member"):
+        await validate_sender_key_event(db, _request(chat, alice, carol, 1))
+
+
+async def test_key_events_cannot_be_addressed_to_yourself(db) -> None:
+    chat, (alice, _bob) = await _group(db, "alice", "bob")
+
+    with pytest.raises(PermissionError, match="yourself"):
+        await validate_sender_key_event(db, _request(chat, alice, alice, 0))
+    with pytest.raises(PermissionError, match="yourself"):
+        await validate_sender_key_event(db, _sender_key(chat, alice, alice, 0))
+
+
+def test_key_request_is_part_of_the_realtime_schema_and_requires_an_epoch() -> None:
+    payload = {
+        "type": "sender_key_request",
+        "chat_id": str(uuid4()),
+        "sender_id": str(uuid4()),
+        "target_id": str(uuid4()),
+        "group_epoch": 3,
+    }
+    assert realtime_event_adapter.validate_python(payload).group_epoch == 3
+
+    del payload["group_epoch"]
+    with pytest.raises(ValidationError):
+        realtime_event_adapter.validate_python(payload)
+
+
+def test_key_request_has_no_room_for_key_material() -> None:
+    payload = {
+        "type": "sender_key_request",
+        "chat_id": str(uuid4()),
+        "sender_id": str(uuid4()),
+        "target_id": str(uuid4()),
+        "group_epoch": 0,
+        "ciphertext": "Y2lwaGVy",
+    }
+    with pytest.raises(ValidationError):
+        realtime_event_adapter.validate_python(payload)
+
+
+def test_stale_epoch_errors_carry_a_machine_readable_code() -> None:
+    stale = ws_api._error_for(StaleGroupEpoch("moved on"))
+    other = ws_api._error_for(PermissionError("nope"))
+
+    assert stale["code"] == "stale_group_epoch"
+    assert other["code"] is None
+    assert ErrorEvent(detail="x").code is None
+
+
+async def test_key_relay_allows_a_whole_rotation_but_not_unbounded_traffic() -> None:
+    limiter = WebSocketRateLimiter(None)
+
+    # One rotation in a sizeable group: well past the shared 10-per-minute default.
+    for _ in range(100):
+        assert await limiter.can_send_key_event("alice") is True
+
+    for _ in range(140):
+        await limiter.can_send_key_event("alice")
+    assert await limiter.can_send_key_event("alice") is False
+    # One user's traffic does not consume another's budget.
+    assert await limiter.can_send_key_event("bob") is True
+
+
+async def test_key_requests_are_bounded() -> None:
+    limiter = WebSocketRateLimiter(None)
+
+    results = [await limiter.can_send_key_request("alice") for _ in range(61)]
+
+    assert results[:60] == [True] * 60
+    assert results[60] is False
