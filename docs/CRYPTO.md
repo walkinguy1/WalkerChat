@@ -7,6 +7,14 @@ auditable: if the code and this document disagree, that is a bug in one of them.
 Implementation lives in `frontend/src/lib/crypto/`. Tests are in
 `frontend/src/lib/crypto/__tests__/`; run them with `npm run test` from `frontend/`.
 
+**This protocol has not been independently audited.** It uses audited primitive
+libraries, but the way they are assembled, and the group key lifecycle in particular,
+have only been reviewed by the authors. Do not read any statement here as "secure"; read
+it as "this is what the code does and the listed tests check". See
+[`SECURITY.md`](../SECURITY.md) for the threat model and limits, and
+[`docs/implementation/phase-06-crypto-hardening.md`](implementation/phase-06-crypto-hardening.md)
+for the evidence behind each property.
+
 ## Primitives
 
 | Role | Algorithm | Source |
@@ -164,6 +172,24 @@ Four changes from the previous design, each fixing a specific defect:
   in a `NOT NULL` public-key column. Accounts now start with genuinely null keys and
   publish them after registration.
 
+Two further rules, both from Phase 6 and both pinned by tests:
+
+- **Discovery is limited.** A bundle or device list can only be requested for yourself,
+  an accepted contact who has not blocked you, or someone you share a chat with. A
+  stranger or a blocked contact gets `404`, and nothing is consumed. Sharing a *group* is
+  enough even across a block, because group key distribution needs the bundle; a test
+  pins that so a change is deliberate. A group member can therefore spend another
+  member's one-time prekeys, up to the per-requester claim rate limit.
+- **An identity change is accepted but never hidden.** Publishing a different identity
+  key for an existing device is treated as a reinstall: the server cannot tell it from an
+  attacker holding the account credentials. It records the time, deletes the old
+  one-time prekeys (their private halves are gone), and reports the new key in every
+  bundle from then on. Clients turn that into a change warning and reset trust.
+
+The claim is tested sequentially: each one-time prekey is handed out exactly once and
+in order, and an empty pool still returns a usable bundle. The *concurrent* case relies
+on `FOR UPDATE SKIP LOCKED`, which only PostgreSQL honours, and has not been tested.
+
 Running out of one-time prekeys is expected and does not block a handshake: X3DH simply
 omits the `DH4` term. Clients replenish against `GET /api/keys/opks/count` well before
 the pool empties.
@@ -172,11 +198,16 @@ the pool empties.
 
 Implemented in `frontend/src/lib/crypto/store.ts`, backed by IndexedDB.
 
-A master key is derived from the account password with **PBKDF2-SHA256, 600,000
-iterations** (OWASP's current floor) over a per-vault random 16-byte salt. The salt and
-iteration count are stored in the clear; a sealed known plaintext acts as a verifier so
-a wrong password fails immediately with a clear error rather than surfacing later as an
-opaque decryption failure inside the ratchet.
+A master key is derived from a **separate local vault passphrase** (at least 16
+characters, chosen by the user, never derived from Google or account credentials and
+never sent to any server) with **PBKDF2-SHA256, 600,000 iterations** (OWASP's current
+floor) over a per-vault random 16-byte salt. The salt and iteration count are stored in
+the clear; a sealed known plaintext acts as a verifier so a wrong passphrase fails
+immediately with a clear error rather than surfacing later as an opaque decryption
+failure inside the ratchet. The database is scoped to the account id, and each browser
+profile creates its own device id and keys. See
+[`phase-03-vault.md`](implementation/phase-03-vault.md) for the layout, versioning and
+legacy migration. A forgotten passphrase cannot be recovered.
 
 Everything sensitive is sealed under that master key with AES-256-GCM and a random IV:
 
@@ -186,6 +217,8 @@ Everything sensitive is sealed under that master key with AES-256-GCM and a rand
 | `signedPreKeys` | private prekey | public key, signature, id, createdAt |
 | `oneTimePreKeys` | private prekey | public key, id |
 | `sessions` | full ratchet state | peer id |
+| `senderKeys` | chain key, skipped keys, own signing private key | distribution scope, sender id, iteration, signing public key |
+| `outgoing` | plaintext of messages this device sent | client message id, chat id |
 | `peers` | — | peer identity key, trust flag, timestamps |
 
 Ratchet state is sealed as well as the identity key, not instead of it: it holds the
@@ -229,25 +262,121 @@ message keys     = HKDF-SHA256(ikm = mk, salt = 32 zero bytes,
                                info = "WalkerChatSenderKeyMessageKeys", len = 44)
                    -> (aes_key[32], iv[12])
 wire format      = iteration[uint32 BE] || ciphertext || XEdDSA signature[64]
-AEAD AD          = "<groupId>:<senderId>" || iteration
+AEAD AD          = "<scope>:<senderId>" || iteration
+scope(group, e)  = group                 when e = 0   (the original format)
+                   group "@" e           when e >= 1
 ```
 
-Three properties worth stating plainly:
+Properties of the chain itself:
 
 - **Every message is signed.** Every member holds every other member's chain key, so
   without a per-sender signing key any member could forge messages in another member's
   name. The signing private key never leaves its owner.
 - **Groups have no post-compromise security.** A leaked chain key stays useful until
-  that member rotates. Forward secrecy is retained (the chain only moves forward), and
-  rotation is what bounds the damage.
-- **Removing a member requires rotation.** They keep the chain keys they were given, so
-  removal alone does not stop them reading future messages. The API says so explicitly
-  in its response rather than implying the job is done.
+  that member's chain is replaced. Forward secrecy is retained (the chain only moves
+  forward), and replacement is what bounds the damage.
+- **A distribution carries the chain's *current* key,** so someone added later, or
+  answered later, cannot read what came before.
+
+### Membership epochs
+
+Each group has a **membership epoch**, a counter kept by the server. It starts at 0 and
+increases by one, in the same database transaction, every time a member is added or
+removed. It is not secret and says nothing about key material.
+
+Sender chains are scoped to an epoch. The scope is also the authenticated data, so a
+message cannot be relabelled as belonging to another epoch and a chain from one epoch
+cannot decrypt another's messages. Epoch 0 uses the bare group id, so groups that
+existed before epochs decrypt exactly as before, and a stored message with no epoch is
+read as epoch 0.
+
+**What the server enforces.** It never needs key material to do so:
+
+- a group message must carry exactly one shared envelope (`*`) and the group's *current*
+  epoch, or it is refused; a direct message may not use `*` or carry an epoch;
+- a `sender_key` event must be for a group, between two current members, for the current
+  epoch, and not addressed to its own sender;
+- a `sender_key_request` event is held to the same rules;
+- a resend of a message already stored is acknowledged as it was, before the epoch is
+  considered, so a retry is neither an error nor a second ciphertext;
+- key events are rate limited per user (by default 240 distributions and 60 requests per
+  minute, with the one-minute window set by `auth_rate_limit_window_seconds`).
+
+**What each client does.** The cryptographic behaviour below is covered by tests in
+`frontend/src/lib/crypto/__tests__/`. The event handling that triggers it (reacting to
+`membership_changed`, sending requests and answers, recovering from `stale_group_epoch`)
+lives in `frontend/src/App.tsx` and is checked by the type checker and linter only, not
+by an end-to-end test.
+
+1. On `membership_changed`, the client re-reads the group from the server, creates a
+   **fresh** chain for the new epoch (new random chain key and signing key, nothing
+   derived from the old chain) and sends it to each current member device over that
+   device's pairwise session. If the event is missed, the first send in the new epoch does
+   the same.
+2. The server refuses group traffic keyed for any other epoch, and a refusal
+   (`stale_group_epoch`) makes the client refresh the group, so a client with a stale
+   view cannot keep sending under an old key.
+3. A receiver accepts a distribution only if all of these hold: the distribution's scope
+   is the group and epoch the relay event named; its claimed owner is **the user whose
+   pairwise session decrypted it** (otherwise a member could install a chain for
+   someone else and then forge that person's messages); that user is currently a member
+   per a freshly fetched roster; and its fields are well formed (32-byte keys, a uint32
+   iteration). A repeat of a chain it already holds is ignored rather than rewinding it.
+4. Decrypting with no chain for that sender and epoch raises `MissingSenderKey`. It never
+   tries another epoch's key and is never shown as text; the message shows why it cannot
+   be read.
+
+### Missed distributions and resync
+
+Distributions are relayed, not stored, so a member who was offline misses them. The
+recovery is to ask:
+
+- On a message it cannot read for want of a key, the client sends a
+  `sender_key_request` (no key material) to the sender, **only for the group's current
+  epoch**. A message from an earlier epoch is reported as unavailable, not requested.
+- The sender answers only if the requester is a current member per a fresh roster, only
+  for the current epoch, and no more than once per ten seconds per requester. The answer
+  is an ordinary distribution over the requester's pairwise sessions, containing the
+  chain's current position. It never re-sends a chain the sender merely *received*.
+- Requests are bounded: one immediately, then after 5, 15 and 45 seconds, then the state
+  becomes "key unavailable". The state expires after ten minutes so a later message may
+  try again, and every table involved is capped. Nothing here blocks sending or the UI.
+
+A message sent before the requester's key arrives stays unreadable to them: the chain
+only moves forward.
+
+### What removal achieves
+
+Tested: a removed member who keeps every key they ever received, and a store that is
+still open, cannot decrypt messages sent in the epoch after their removal, neither with
+their old chain nor by relabelling the epoch. The server also refuses their key
+distributions and key requests, and refuses to send them any.
+
+Not achieved, and not claimed:
+
+- Anything the removed member already received stays readable to them.
+- The new epoch only helps once the remaining members' devices have rotated. Until a
+  member's new chain reaches you, you cannot read their new messages.
+- Group membership comes from the server. A server that adds a member, or a removed member
+  who colludes with a current one, can obtain the new keys. Safety numbers protect
+  pairwise identity; they do not authenticate the roster.
+- Rotation protects *future* messages only. It gives no post-compromise security for a
+  member whose device is already compromised.
+- Own old-epoch chains are kept (late messages from them must still be readable) and are
+  not erased on rotation.
+
+### Known defect: multi-device senders
+
+A chain is stored under `(scope, userId)`, not `(scope, device)`. Two devices of one user
+in the same group each create a chain for that user, and a recipient keeps only the one
+that arrived last. Messages from the other device then fail to authenticate. The tests
+check that distributions reach every device, not that two sending devices coexist. This
+needs a wire-visible change and is described as an open design proposal in the Phase 6
+report rather than patched here.
 
 Distribution is the subtle part: a sender key is itself secret, so it travels to each
 recipient *device* over the pairwise Double Ratchet session with that device. Groups
-therefore depend on 1:1 sessions and inherit their authentication. A distribution
-carries the chain's *current* key, so someone added later cannot read earlier messages.
+therefore depend on 1:1 sessions and inherit their authentication.
 
 ## Multi-device
 
@@ -269,6 +398,17 @@ device's identity key and silently broke every session it had.
   new key that can read the conversation, and the other party should be told rather than
   quietly enrolled.
 
+Envelope selection is strict, because the map comes from the relay. A direct message is
+read only from the entry addressed to *this* device (the group `*` entry is ignored), a
+group message only from `*`, and no entry means the message is not addressed to this
+device. An envelope made for one device cannot be opened by another device of the same
+account, by someone else's device, or under a different sending device's name; each of
+these is tested.
+
+There is deliberately no way to export, back up or clone a vault. Two live copies of one
+ratchet would break both, so a new device is always a new identity. A tripwire test fails
+if such a method is added.
+
 Because a sender cannot decrypt their own ciphertext, sent plaintext is kept in a local
 sealed log (`outgoing`). Without it your own messages would be unreadable to you after a
 reload -- not a bug that can be fixed with better key management, but an inherent
@@ -280,6 +420,16 @@ consequence of encrypting to the recipient's chain.
   reactions are sent as messages — a per-reaction event count.
 - **Endpoint compromise.** Decrypted plaintext is indexed client-side for search and
   rendered to blob URLs for images. Anything with code execution in the page sees it.
-- **Group metadata.** Membership, group size, and who sends how often are all visible.
+- **Group metadata.** Membership, group size, who sends how often, and now each
+  membership change (the epoch) are all visible.
 - **A group member.** Sender Keys give every member the ability to read everything sent
   to the group, and no post-compromise security within it.
+- **The roster and the key directory.** Both come from the server. Safety numbers let two
+  people check each other's identity; nothing authenticates who the server says is in a
+  group.
+- **A removed member's history.** See "What removal achieves" above.
+- **Received-message history after a reload.** Received plaintext is not cached locally
+  (only messages this device sent are), so a ratchet or chain that has already consumed a
+  message cannot read it again.
+- **Availability.** The server can drop, delay or reorder traffic, and refuse group
+  traffic by reporting a wrong epoch.
