@@ -517,7 +517,8 @@ async def validate_webrtc_event(session: AsyncSession, event: WebRTCSignalEvent)
     """Stop call signals from reaching users who do not share the chat.
 
     Without this, any authenticated socket could push an offer at any user id
-    and force their client to ring.
+    and force their client to ring. Calls are limited to direct chats, which also
+    applies the block check: inside a group a blocked user could otherwise still ring.
     """
     await ensure_directed_delivery_allowed(
         session,
@@ -525,6 +526,11 @@ async def validate_webrtc_event(session: AsyncSession, event: WebRTCSignalEvent)
         sender_id=event.sender_id,
         target_id=event.target_id,
     )
+    if event.target_id == event.sender_id:
+        raise PermissionError("You cannot call yourself.")
+    chat = await session.get(Chat, event.chat_id)
+    if chat is None or chat.type != ChatType.DIRECT:
+        raise PermissionError("Calls are only available in direct conversations.")
 
 
 def chat_display_name(chat: Chat, members: list[DemoChatMember], viewer_id: UUID) -> str:
