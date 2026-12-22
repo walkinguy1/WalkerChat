@@ -54,6 +54,8 @@ const mediaConstraints = (media: CallMediaKind): MediaStreamConstraints => ({
   video: media === 'video' ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false,
 });
 
+const RING_TIMEOUT_MS = 45_000;
+
 const describeMediaError = (error: unknown): string => {
   if (error instanceof DOMException) {
     if (error.name === 'NotAllowedError') {
@@ -149,10 +151,14 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
 
   const fail = useCallback(
     (message: string) => {
+      // Once a peer connection exists the other side may know about this call.
+      if (peerRef.current && callIdRef.current) {
+        send({ type: 'webrtc_hangup', call_id: callIdRef.current, media: mediaKindRef.current, payload: {} });
+      }
       onErrorRef.current?.(message);
       teardown('error');
     },
-    [teardown],
+    [send, teardown],
   );
 
   useEffect(() => {
@@ -391,6 +397,18 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     teardown('idle');
   }, [send, teardown]);
 
+  // A peer who refreshes or loses the network before connecting sends nothing, so
+  // neither side may wait forever. A ringing callee dismisses quietly: a reject from
+  // one idle tab would end a call being answered in another.
+  useEffect(() => {
+    if (status !== 'dialing' && status !== 'ringing' && status !== 'connecting') return;
+    const timer = window.setTimeout(() => {
+      if (status === 'ringing') teardown('idle');
+      else fail(status === 'dialing' ? 'No answer.' : 'The call could not be connected.');
+    }, RING_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [status, fail, teardown]);
+
   const toggleMute = useCallback(() => {
     const tracks = localStreamRef.current?.getAudioTracks() ?? [];
     if (!tracks.length) {
@@ -476,17 +494,19 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
         }
 
         case 'webrtc_answer': {
-          if (!peer || signal.call_id !== callIdRef.current) {
+          // A second answer (another tab of the callee) must not break the first.
+          if (!peer || peer.remoteDescription || signal.call_id !== callIdRef.current) {
             return;
           }
 
+          // Set before awaiting, so it cannot overwrite a later 'active'.
+          setStatus('connecting');
           try {
             await peer.setRemoteDescription({
               type: 'answer',
               sdp: String(signal.payload.sdp ?? ''),
             });
             await drainPendingCandidates(peer);
-            setStatus('connecting');
           } catch {
             fail('The call answer could not be applied.');
           }
@@ -522,6 +542,8 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
           if (signal.call_id !== callIdRef.current && signal.call_id !== incomingCallRef.current?.callId) {
             return;
           }
+          // Once answered, a late reject from another tab is stale.
+          if (peer?.remoteDescription && incomingCallRef.current === null) return;
           onErrorRef.current?.('The call was declined.');
           teardown('idle');
           return;

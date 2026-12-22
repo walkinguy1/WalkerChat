@@ -140,5 +140,48 @@ describe('one-to-one calls', () => {
     expect(result.current.status).toBe('ringing');
   });
 
+  it('keeps an answered call despite a duplicate answer or late reject', async () => {
+    getUserMedia.mockResolvedValue(makeStream());
+    const { result } = render();
+    let callId = '';
+    await act(async () => { callId = (await result.current.startCall('audio', route))!; });
+    const answer = { ...offer, type: 'webrtc_answer' as const, call_id: callId };
+    await act(async () => { await result.current.handleSignal(answer); });
+    await act(async () => {
+      await result.current.handleSignal(answer);
+      await result.current.handleSignal({ ...answer, type: 'webrtc_reject' });
+    });
+    expect(FakePeer.instances[0].setRemoteDescription).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('connecting');
+  });
 
+  it('tells the peer when the connection fails', async () => {
+    getUserMedia.mockResolvedValue(makeStream());
+    const { result } = render();
+    await act(async () => { await result.current.startCall('audio', route); });
+    const peer = FakePeer.instances[0];
+    act(() => { peer.connectionState = 'failed'; peer.onconnectionstatechange?.(); });
+    expect(sendSignal).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'webrtc_hangup', ...addressed }));
+  });
+
+  it('gives up on an unanswered call', async () => {
+    vi.useFakeTimers();
+    const stream = makeStream();
+    getUserMedia.mockResolvedValue(stream);
+    const { result } = render();
+    await act(async () => { await result.current.startCall('audio', route); });
+    act(() => { vi.advanceTimersByTime(45_000); });
+    expect(result.current.status).toBe('error');
+    expect(stream.audio.stop).toHaveBeenCalled();
+    expect(sendSignal).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'webrtc_hangup' }));
+  });
+
+  it('dismisses an unanswered incoming call without sending anything', async () => {
+    vi.useFakeTimers();
+    const { result } = render();
+    await act(async () => { await result.current.handleSignal(offer); });
+    act(() => { vi.advanceTimersByTime(45_000); });
+    expect(result.current.status).toBe('idle');
+    expect(sendSignal).not.toHaveBeenCalled();
+  });
 });
