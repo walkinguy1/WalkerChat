@@ -15,6 +15,30 @@ ends. Closing the signaling socket ends the call. Audio calls request no camera.
 The overlay warns when no TURN relay is configured or configuration loading fails.
 Status and generic errors are shown without SDP or candidate contents.
 
+## Authorization
+
+The server relays a signal only when the sender matches the socket user, sender
+and target are two different members of a direct chat, and neither has blocked
+the other. Group chats cannot signal; the client hides calling there.
+
+## Defects found in review and fixed
+
+- Signals used the chat open on screen, so switching chats during a call, or
+  receiving one from another chat, could send SDP and ICE to the wrong person.
+- Group members could ring each other despite a block, and the group call button
+  rang whichever other member was listed first.
+- Answer, ICE, reject and hang-up were matched by call ID only, not by peer and chat.
+- A second answer ended a live call; a late reject from another tab did too.
+- A failed connection did not tell the peer.
+- An unanswered call waited forever. It now ends after 45 seconds.
+
+## Known limits
+
+- A user's open tabs all ring. Answering in one does not stop the others, which
+  stop ringing after 45 seconds. Rejecting in one before another answers ends the call.
+- Signals are not rate limited and payload size is not capped.
+- A call placed before an older client is reloaded may be refused if it is in a group.
+
 ## Configuration
 
 Set the following backend variables. Compose forwards them to the backend.
@@ -48,15 +72,13 @@ All cases below require real clients and are **not yet performed**.
 
 ## Verification limits
 
-Automated tests use mocked media devices and peer connections. Real camera,
-microphone, network traversal, relay credentials and browser playback remain
-unverified. The requested backend authorization review and forged-signaling
-tests remain outstanding for the project maintainer.
+Automated tests use mocked media devices and peer connections, and an in-memory
+SQLite database with a fake socket manager. Real camera, microphone, network
+traversal, relay credentials and browser playback remain unverified.
 
 | Check | Result |
 |---|---|
-| Frontend `npm test -- --run` | Passed, 17 files and 272 tests |
-| Frontend `npm run build` | Passed |
-| Frontend `npm run lint` | Passed |
-| `docker compose --env-file .env.example config --quiet` | Passed |
-| Backend suite and authorization tests | Not run in this phase |
+| Backend `python -m pytest` | Passed, 163 tests (42 new in `test_phase7_webrtc.py`) |
+| Frontend `npm test` | Passed, 17 files and 278 tests |
+| Frontend `npm run build`, `npm run lint` | Passed |
+| `docker compose --env-file .env.example config --quiet` | Passed earlier in Phase 7; not rerun |

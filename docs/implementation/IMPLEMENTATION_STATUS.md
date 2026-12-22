@@ -1,6 +1,6 @@
 # WalkerChat implementation status
 
-Updated: 2026-11-19
+Updated: 2026-12-22
 
 ## Phase 1: trustworthy baseline and safe configuration
 
@@ -288,7 +288,7 @@ not implemented. Keep MinIO intact until historical-object migration is verified
 **Status: not complete.** Implemented and tested, with two items open: multi-device group
 senders collide on one sender chain (a design proposal is written, not implemented), and
 no independent cryptographic audit has been done, which is a **release blocker for any
-highly sensitive use**. Phase 7 has not been started.
+highly sensitive use**.
 
 Details, findings, wire compatibility and test evidence are in
 [`phase-06-crypto-hardening.md`](phase-06-crypto-hardening.md). The protocol itself is
@@ -336,6 +336,8 @@ disconnects and warns about missing TURN. Compose forwards the backend ICE
 settings. See [phase-07-webrtc.md](phase-07-webrtc.md) for configuration and
 the manual network matrix.
 
-The backend authorization review and forged-signaling tests remain outstanding.
+The backend authorization review is complete and forged-signaling tests are in
+place. Calls are limited to unblocked direct chats, and each call stays bound to
+its own chat and peer.
 Real camera, microphone, TURN and cross-network tests have not been run.
 Automated results are recorded in the Phase 7 report.
