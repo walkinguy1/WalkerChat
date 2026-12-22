@@ -16,6 +16,7 @@ from app.models import Chat, ChatMember, ChatType, User
 from app.models.contact import Contact, ContactBlock, ContactRequest
 from app.schemas.chat import DemoUserProfile
 from app.services.chat import (
+    bump_membership_epoch,
     build_initials,
     chat_member_ids,
     display_name_for_user,
@@ -128,6 +129,9 @@ async def add_chat_member(session: AsyncSession, *, chat: Chat, user_id: UUID) -
         raise ValueError("Group members must be accepted contacts of the group owner.")
 
     session.add(ChatMember(chat_id=chat.id, user_id=user_id, role="MEMBER"))
+    # Same transaction as the membership change: there is no instant at which the roster
+    # and the epoch disagree.
+    await bump_membership_epoch(session, chat.id)
     await session.commit()
     return True
 
@@ -154,6 +158,7 @@ async def remove_chat_member(session: AsyncSession, *, chat: Chat, user_id: UUID
             ChatMember.chat_id == chat.id, ChatMember.user_id == user_id
         )
     )
+    await bump_membership_epoch(session, chat.id)
     await session.commit()
 
 

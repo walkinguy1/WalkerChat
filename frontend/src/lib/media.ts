@@ -273,5 +273,11 @@ export const downloadAndDecryptAttachment = async (
     new Uint8Array(ciphertext),
     new Uint8Array(0),
   );
+  // The descriptor travels inside the end-to-end encrypted message, so its size is the
+  // sender's own statement of what they uploaded. A blob that authenticates but is a
+  // different length is not that file, and is refused rather than opened.
+  if (Number.isFinite(attachment.size) && plaintext.byteLength !== attachment.size) {
+    throw new Error('Attachment does not match its description.');
+  }
   return new Blob([toArrayBuffer(plaintext)], { type: attachment.mime });
 };

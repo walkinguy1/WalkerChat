@@ -15,6 +15,7 @@ import type { CallMediaKind } from '../types/chat';
 
 interface CallOverlayProps {
   status: CallStatus;
+  connectionNotice: string | null;
   mediaKind: CallMediaKind;
   peerName: string;
   peerInitials?: string;
@@ -123,6 +124,7 @@ const CallControl = ({
 
 export const CallOverlay = ({
   status,
+  connectionNotice,
   mediaKind,
   peerName,
   peerInitials,
@@ -224,6 +226,11 @@ export const CallOverlay = ({
           ) : null}
         </div>
 
+        {connectionNotice ? (
+          <p role="status" className="bg-[#0f1117] px-4 py-2 text-center text-xs text-white/70">
+            {connectionNotice}
+          </p>
+        ) : null}
         {/* Controls */}
         <div className="flex flex-shrink-0 items-center justify-center gap-3 border-t border-white/10 bg-[#0f1117] px-6 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
           {isRinging ? (

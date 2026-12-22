@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, mergeMessages } from '../chat';
+import { acknowledgeMessage, belongsToActiveChat, compareSentAt, decodeMessagePayload, groupEpochOf, mergeMessages, selectEnvelope } from '../chat';
 import type { DisplayMessage } from '../../types/chat';
 
 const message = (overrides: Partial<DisplayMessage>): DisplayMessage => ({
@@ -170,5 +170,100 @@ describe('acknowledgeMessage', () => {
 
     const acknowledged = acknowledgeMessage([first, second], 'client-1', 'server-1', '2026-09-05T10:00:00');
     expect(acknowledged.find((entry) => entry.clientMessageId === 'client-2')?.state).toBe('sending');
+  });
+});
+
+describe('groupEpochOf', () => {
+  it('stamps the epoch on rooms', () => {
+    expect(groupEpochOf({ kind: 'room', membership_epoch: 4 })).toBe(4);
+    expect(groupEpochOf({ kind: 'room', membership_epoch: 0 })).toBe(0);
+  });
+
+  it('leaves direct chats without one, which the server would refuse', () => {
+    expect(groupEpochOf({ kind: 'direct', membership_epoch: 0 })).toBeUndefined();
+  });
+});
+
+describe('duplicate and reordered deliveries', () => {
+  const readable: DisplayMessage = {
+    id: 'srv-1',
+    clientMessageId: 'c1',
+    serverMessageId: 'srv-1',
+    senderId: 'alice',
+    body: 'hello',
+    sentAt: '2026-12-20T10:00:00Z',
+    state: 'sent',
+  };
+  const failedRead: DisplayMessage = { ...readable, body: '', state: 'failed', failure: 'undecryptable' };
+
+  it('does not let a failed second read replace a message that was already readable', () => {
+    // The second decrypt of a consumed message always fails; it must not erase the first.
+    const merged = mergeMessages([readable], failedRead);
+
+    expect(merged).toEqual([readable]);
+  });
+
+  it('holds when the duplicate matches on the client id alone', () => {
+    const noServerId = { ...failedRead, serverMessageId: undefined };
+
+    expect(mergeMessages([{ ...readable, serverMessageId: undefined }], noServerId)[0].body).toBe(
+      'hello',
+    );
+  });
+
+  it('still lets a readable message replace a failed one, so a retry can succeed', () => {
+    const merged = mergeMessages([failedRead], readable);
+
+    expect(merged).toEqual([readable]);
+  });
+
+  it('keeps one copy however many times the same readable event arrives', () => {
+    let state: DisplayMessage[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      state = mergeMessages(state, readable);
+    }
+
+    expect(state).toHaveLength(1);
+  });
+
+  it('orders reordered arrivals by send time', () => {
+    const later = { ...readable, id: 'srv-2', serverMessageId: 'srv-2', clientMessageId: 'c2', sentAt: '2026-12-20T10:05:00Z', body: 'second' };
+
+    const merged = mergeMessages(mergeMessages([], later), readable);
+
+    expect(merged.map((message) => message.body)).toEqual(['hello', 'second']);
+  });
+});
+
+describe('selectEnvelope', () => {
+  const envelopes = { 'device-1': 'for-device-1', 'device-2': 'for-device-2', '*': 'shared' };
+
+  it('reads a direct message only from the entry for this device', () => {
+    expect(selectEnvelope(envelopes, 'device-2', 'direct')).toBe('for-device-2');
+  });
+
+  it('does not fall back to the shared entry in a direct chat', () => {
+    expect(selectEnvelope({ '*': 'shared' }, 'device-1', 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, 'device-3', 'direct')).toBeNull();
+  });
+
+  it('reads a group message only from the shared entry', () => {
+    expect(selectEnvelope(envelopes, 'device-1', 'room')).toBe('shared');
+    expect(selectEnvelope({ 'device-1': 'per-device' }, 'device-1', 'room')).toBeNull();
+  });
+
+  it('treats a missing or empty entry, or an unknown chat, as not addressed to us', () => {
+    expect(selectEnvelope({ 'device-1': '' }, 'device-1', 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, null, 'direct')).toBeNull();
+    expect(selectEnvelope(envelopes, 'device-1', null)).toBeNull();
+  });
+
+  it('cannot be tricked into reading the shared entry by naming this device "*"', () => {
+    expect(selectEnvelope(envelopes, '*', 'direct')).toBeNull();
+  });
+
+  it('does not read inherited object properties as envelopes', () => {
+    expect(selectEnvelope({}, 'constructor', 'direct')).toBeNull();
+    expect(selectEnvelope({}, '__proto__', 'direct')).toBeNull();
   });
 });

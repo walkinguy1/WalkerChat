@@ -18,11 +18,11 @@ media storage, change the WebSocket event schema, or modify WebRTC implementatio
 |---|---|
 | Frontend | `frontend/src/main.tsx`, `frontend/src/App.tsx`; React/Vite. `frontend/src/lib/auth.ts` adapts Supabase Auth/Google PKCE sessions; `frontend/src/lib/api.ts` exchanges verified provider sessions for WalkerChat API tokens. `SignIn.tsx`, `AuthOnboarding.tsx`, and `VaultUnlock.tsx` handle login, profile setup, and local vault unlock separately. |
 | Backend | `backend/app/main.py` creates the FastAPI app and lifespan; routers live in `backend/app/api/`, models in `backend/app/models/`, and business logic in `backend/app/services/`. Endpoints are async. |
-| PostgreSQL and migrations | SQLAlchemy models in `backend/app/models/`; migrations are `0001_e2ee_baseline.py`, `0002_supabase_identity.py`, and `0003_contacts_and_chat_admin.py`. The revisions preserve existing `users.id` values; Phase 4 adds normalized usernames and additive contact/block tables without removing chats or messages. `backend/alembic/env.py` takes the database URL from validated app settings. `backend/app/core/database.py` checks for missing model tables at startup. `backend/scripts/check_migration_matches_models.py` compares migration-chain table/column names without a database. |
+| PostgreSQL and migrations | SQLAlchemy models in `backend/app/models/`; migrations are `0001_e2ee_baseline.py`, `0002_supabase_identity.py`, `0003_contacts_and_chat_admin.py`, and `0004_group_membership_epoch.py`. The revisions preserve existing `users.id` values; Phase 4 adds normalized usernames and additive contact/block tables without removing chats or messages. `backend/alembic/env.py` takes the database URL from validated app settings. `backend/app/core/database.py` checks for missing model tables at startup. `backend/scripts/check_migration_matches_models.py` compares migration-chain table/column names without a database. |
 | Authentication | `backend/app/api/auth.py` implements development-only username/password auth, Supabase onboarding/session exchange, explicit dual-proof legacy account linking, logout, and WebSocket-ticket issuance. `backend/app/core/supabase_auth.py` verifies Supabase access tokens; `backend/app/core/security.py` maps internal JWTs to local users and handles revocation/tickets. `backend/app/core/rate_limit.py` limits auth and prekey-claim requests. |
 | WebSockets | `backend/app/api/ws.py` handles `/api/ws/chat`; `backend/app/schemas/chat.py` defines the realtime contract; `backend/app/core/ws_manager.py` tracks sockets and uses Redis Pub/Sub; `backend/app/core/runtime_state.py` stores tickets, revocations, and counters. Message routing follows chat membership. |
 | Contact discovery and group authorization | `backend/app/api/chats.py` and `backend/app/services/chat_admin.py` implement username search, contact requests/blocks, direct-chat eligibility, and owner/admin group mutation checks. `backend/app/models/contact.py` defines relationship records. `backend/app/api/keys.py` limits key discovery to self, accepted contacts, or shared chat members; `backend/app/api/media.py` and WebSocket service checks enforce membership and block policy. Frontend workflows live in `frontend/src/components/NewChatDialog.tsx`, `GroupSettingsDialog.tsx`, `frontend/src/lib/api.ts`, and `frontend/src/App.tsx`. |
-| Cryptography | `frontend/src/lib/crypto/` contains X3DH, XEdDSA, Double Ratchet, Sender Keys, fingerprints, and IndexedDB vault storage. The vault uses PBKDF2-HMAC-SHA-256 and AES-GCM in `store.ts`; Phase 3 moved new vaults to account-ID namespaces, versioned vault metadata, verified legacy copies, and serialized shared-tab state changes. Tests are under `frontend/src/lib/crypto/__tests__/`; `docs/CRYPTO.md` describes protocol details and known limits. |
+| Cryptography | `frontend/src/lib/crypto/` contains X3DH, XEdDSA, Double Ratchet, Sender Keys, fingerprints, and IndexedDB vault storage. The vault uses PBKDF2-HMAC-SHA-256 and AES-GCM in `store.ts`; Phase 3 moved new vaults to account-ID namespaces, versioned vault metadata, verified legacy copies, and serialized shared-tab state changes. Phase 6 added group membership epochs, epoch-scoped Sender Keys, key requests and bounded resync (`groups.ts`, `rekey.ts`). Tests are under `frontend/src/lib/crypto/__tests__/`; `docs/CRYPTO.md` describes protocol details and known limits, and `SECURITY.md` states the threat model. |
 | Encrypted media | `frontend/src/lib/media.ts` validates and encrypts image/PDF/UTF-8 text attachments with per-file AES-GCM keys; `EncryptedAttachment.tsx` decrypts locally and uses download-first documents. `backend/app/api/media.py` checks chat authorization; `backend/app/core/storage.py` uses MinIO locally or private Supabase Storage S3 in non-development deployments. The server stores opaque bytes and non-sensitive operational metadata only. |
 | Calling | `frontend/src/hooks/useWebRTC.ts` and `frontend/src/components/CallOverlay.tsx` implement the browser call flow. Signaling rides the existing chat WebSocket. `backend/app/api/webrtc.py` serves ICE configuration; the backend does not carry call media. |
 
@@ -282,3 +282,60 @@ MinIO media must copy ciphertext objects under the exact existing keys into the 
 Supabase bucket before changing providers. The current browser reads files into memory;
 the supported ceiling is 8 MiB plaintext, and server-side multipart/resumable upload is
 not implemented. Keep MinIO intact until historical-object migration is verified.
+
+## Phase 6: crypto hardening and group key lifecycle
+
+**Status: not complete.** Implemented and tested, with two items open: multi-device group
+senders collide on one sender chain (a design proposal is written, not implemented), and
+no independent cryptographic audit has been done, which is a **release blocker for any
+highly sensitive use**. Phase 7 has not been started.
+
+Details, findings, wire compatibility and test evidence are in
+[`phase-06-crypto-hardening.md`](phase-06-crypto-hardening.md). The protocol itself is
+described in [`../CRYPTO.md`](../CRYPTO.md) and the threat model in
+[`../../SECURITY.md`](../../SECURITY.md).
+
+Summary of what changed:
+
+- A member could forge another member's group messages by installing a chain under their
+  name. Distributions are now bound to the authenticated pairwise sender, group, epoch and
+  current membership.
+- Groups have a server-kept **membership epoch**, advanced atomically on every add or
+  remove. Sender chains are scoped to an epoch and bind it into their authenticated data.
+  The server refuses group messages and key events for any other epoch. Epoch 0 is the
+  original format, so existing groups still decrypt.
+- Remaining members rotate automatically to fresh chains on `membership_changed`, fail
+  closed without a key (`MissingSenderKey`), and can ask for a missed key through a bounded
+  request/answer exchange. A removed member holding every old key cannot read the next
+  epoch (tested).
+- Duplicate deliveries can no longer overwrite readable messages, envelope selection is
+  strict, attachment sizes are checked, and failed messages say why.
+- Key publication and prekey claiming gained backend tests: validation, exactly-once
+  prekeys, visible identity change, discovery limits and rate limiting.
+
+| Check | Result |
+|---|---|
+| Frontend `npm test` | Passed: 16 files, 267 tests. |
+| Frontend `npm run build`, `npm run lint`, `tsc -b` | Passed. |
+| Backend `python -m pytest` | Passed: 121 tests, 63 of them new. Database tests use in-memory SQLite (new dev dependency `aiosqlite`). |
+| `python -m compileall -q app alembic tests` | Passed. |
+| `scripts/check_migration_matches_models.py` | Passed: 11 tables, 63 columns. |
+| `alembic upgrade head --sql` | Passed: offline SQL for revision `0004_group_membership_epoch`; no database connection. |
+| Live PostgreSQL, Redis, Supabase, object storage, browsers, deployment | Not run. |
+| Concurrent prekey claiming under PostgreSQL | Not tested. |
+| `App.tsx` realtime event handling | Type-checked and linted only; no end-to-end test. |
+
+Deploy note: clients that predate this phase cannot send group messages or distribute
+sender keys, so deploy the backend and frontend together.
+
+## Phase 7 — one-to-one WebRTC calls
+
+Call lifecycle and configuration improvements are implemented. The browser
+releases late media requests, ignores stale candidates, handles persistent
+disconnects and warns about missing TURN. Compose forwards the backend ICE
+settings. See [phase-07-webrtc.md](phase-07-webrtc.md) for configuration and
+the manual network matrix.
+
+The backend authorization review and forged-signaling tests remain outstanding.
+Real camera, microphone, TURN and cross-network tests have not been run.
+Automated results are recorded in the Phase 7 report.

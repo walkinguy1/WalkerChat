@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 
 import { beforeEach, describe, expect, it } from 'vitest';
 
+import { computeSafetyNumber } from '../fingerprint';
 import { toBase64 } from '../primitives';
 import {
   DecryptionFailure,
@@ -390,3 +391,173 @@ describe('one-time prekey replenishment', () => {
     expect(await bob.receive(alice, await alice.send(bob, 'replenished'))).toBe('replenished');
   });
 });
+
+describe('envelopes are addressed to one device', () => {
+  it("cannot be read by another of the same account's devices", async () => {
+    const alice = await Client.create('alice', directory);
+    const laptop = await Client.create('bob', directory, 'laptop');
+    const phone = await Client.create('bob', directory, 'phone');
+    const envelopes = await alice.send(laptop, 'for the laptop and the phone, separately');
+
+    // The phone is handed the laptop's ciphertext: a relay mislabelling, or a bug.
+    await expect(
+      phone.manager.decrypt(
+        { userId: 'alice', deviceRowId: alice.deviceRowId },
+        envelopes[laptop.deviceRowId],
+      ),
+    ).rejects.toThrow(DecryptionFailure);
+
+    // Its own envelope still reads, and the failed attempt did not disturb anything.
+    expect(await phone.receive(alice, envelopes)).toBe('for the laptop and the phone, separately');
+    expect(await laptop.receive(alice, envelopes)).toBe('for the laptop and the phone, separately');
+
+    [alice, laptop, phone].forEach((client) => client.close());
+  });
+
+  it("cannot be read by someone else's device", async () => {
+    const alice = await Client.create('alice', directory);
+    const bob = await Client.create('bob', directory);
+    const eve = await Client.create('eve', directory);
+    const envelopes = await alice.send(bob, 'not for eve');
+
+    await expect(
+      eve.manager.decrypt(
+        { userId: 'alice', deviceRowId: alice.deviceRowId },
+        envelopes[bob.deviceRowId],
+      ),
+    ).rejects.toThrow(DecryptionFailure);
+
+    [alice, bob, eve].forEach((client) => client.close());
+  });
+
+  it('is attributed to the device that sent it, not whichever device the relay names', async () => {
+    const aliceLaptop = await Client.create('alice', directory, 'laptop');
+    const alicePhone = await Client.create('alice', directory, 'phone');
+    const bob = await Client.create('bob', directory);
+
+    // Establish a session with the laptop only.
+    await bob.receive(aliceLaptop, await aliceLaptop.send(bob, 'from the laptop'));
+    const second = await aliceLaptop.send(bob, 'also from the laptop');
+
+    // The relay claims the laptop's message came from the phone.
+    await expect(
+      bob.manager.decrypt(
+        { userId: 'alice', deviceRowId: alicePhone.deviceRowId },
+        second[bob.deviceRowId],
+      ),
+    ).rejects.toThrow(DecryptionFailure);
+    // And the true attribution still works.
+    expect(await bob.receive(aliceLaptop, second)).toBe('also from the laptop');
+
+    [aliceLaptop, alicePhone, bob].forEach((client) => client.close());
+  });
+});
+
+describe('a peer whose identity key changes', () => {
+  const reinstall = async (bob: Client) => {
+    const replacement = await Client.create('bob', directory, 'reinstalled');
+    directory.replaceDevice('bob', bob.deviceRowId, replacement.deviceRowId);
+    replacement.deviceRowId = bob.deviceRowId;
+    return replacement;
+  };
+
+  it('is reported to the user, once, with both keys', async () => {
+    const alice = await Client.create('alice', directory);
+    const bob = await Client.create('bob', directory);
+    await bob.receive(alice, await alice.send(bob, 'before'));
+    expect(alice.identityChanges).toEqual([]);
+
+    const oldKey = (await bob.store.loadIdentity())!.publicKey;
+    const replacement = await reinstall(bob);
+    const newKey = (await replacement.store.loadIdentity())!.publicKey;
+    await alice.send(replacement, 'after the reinstall');
+
+    expect(alice.identityChanges).toHaveLength(1);
+    expect(alice.identityChanges[0].peerId).toBe('bob');
+    expect(Array.from(alice.identityChanges[0].previousIdentityKey)).toEqual(Array.from(oldKey));
+    expect(Array.from(alice.identityChanges[0].newIdentityKey)).toEqual(Array.from(newKey));
+
+    // Seeing the same new key again is not another change.
+    await alice.send(replacement, 'and again');
+    expect(alice.identityChanges).toHaveLength(1);
+
+    [alice, bob, replacement].forEach((client) => client.close());
+  });
+
+  it('gets a fresh session; the old installation cannot read what follows', async () => {
+    const alice = await Client.create('alice', directory);
+    const bob = await Client.create('bob', directory);
+    await bob.receive(alice, await alice.send(bob, 'before'));
+
+    const replacement = await reinstall(bob);
+    const envelopes = await alice.send(replacement, 'after the reinstall');
+
+    expect(await replacement.receive(alice, envelopes)).toBe('after the reinstall');
+    await expect(bob.receive(alice, envelopes)).rejects.toThrow();
+
+    [alice, bob, replacement].forEach((client) => client.close());
+  });
+
+  it('changes the safety number, and both people still see the same one', async () => {
+    const alice = await Client.create('alice', directory);
+    const bob = await Client.create('bob', directory);
+    const aliceKey = (await alice.store.loadIdentity())!.publicKey;
+    const oldBobKey = (await bob.store.loadIdentity())!.publicKey;
+
+    const before = computeSafetyNumber(
+      { identityKeys: [aliceKey], identifier: 'alice' },
+      { identityKeys: [oldBobKey], identifier: 'bob' },
+    );
+
+    const replacement = await reinstall(bob);
+    const newBobKey = (await replacement.store.loadIdentity())!.publicKey;
+    const aliceView = computeSafetyNumber(
+      { identityKeys: [aliceKey], identifier: 'alice' },
+      { identityKeys: [newBobKey], identifier: 'bob' },
+    );
+    const bobView = computeSafetyNumber(
+      { identityKeys: [newBobKey], identifier: 'bob' },
+      { identityKeys: [aliceKey], identifier: 'alice' },
+    );
+
+    expect(aliceView).not.toBe(before);
+    expect(bobView).toBe(aliceView);
+
+    [alice, bob, replacement].forEach((client) => client.close());
+  });
+});
+
+describe('every installation is its own device', () => {
+  it('has its own identity, device id, prekeys and ratchet state', async () => {
+    const alice = await Client.create('alice', directory);
+    const bobLaptop = await Client.create('bob', directory, 'laptop');
+    const bobPhone = await Client.create('bob', directory, 'phone');
+
+    // Two installations of one account share nothing that identifies them.
+    expect(await bobLaptop.store.deviceId()).not.toBe(await bobPhone.store.deviceId());
+    expect(Array.from((await bobLaptop.store.loadIdentity())!.publicKey)).not.toEqual(
+      Array.from((await bobPhone.store.loadIdentity())!.publicKey),
+    );
+    expect(await bobLaptop.store.countOneTimePreKeys()).toBeGreaterThan(0);
+    expect(await bobPhone.store.countOneTimePreKeys()).toBeGreaterThan(0);
+
+    // A conversation with the laptop creates no ratchet state on the phone.
+    const envelopes = await alice.send(bobLaptop, 'hello');
+    await bobLaptop.receive(alice, envelopes);
+    const peerKey = `${'alice'}:${alice.deviceRowId}`;
+    expect(await bobPhone.store.loadPeerIdentity(peerKey)).toBeNull();
+
+    [alice, bobLaptop, bobPhone].forEach((client) => client.close());
+  });
+
+  it('offers no way to export or clone the vault', () => {
+    // A tripwire, not a proof: copying a vault to another device would put two live
+    // copies of one ratchet in the world, which breaks both. If a method like this is ever
+    // added it should be a deliberate, reviewed decision, and this test should say so.
+    const names = Object.getOwnPropertyNames(CryptoStore.prototype);
+    const offenders = names.filter((name) => /export|backup|clone|dump|snapshot|restore/i.test(name));
+
+    expect(offenders).toEqual([]);
+  });
+});
+

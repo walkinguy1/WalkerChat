@@ -44,6 +44,25 @@ const UNDECRYPTABLE = new Set([
   '[Encrypted payload]',
 ]);
 
+/**
+ * What to say in place of text we could not read. Each case names a real situation, so
+ * a failure is never shown as an empty bubble or as ordinary content.
+ */
+const lockedMessage = (message: DisplayMessage): string => {
+  switch (message.failure) {
+    case 'awaiting_key':
+      return "Waiting for this member's new group key…";
+    case 'key_unavailable':
+      return "Key unavailable. Ask them to open WalkerChat so it can share its key again.";
+    case 'undecryptable':
+      return 'This message could not be decrypted';
+    default:
+      return message.body === '[Unable to decrypt]'
+        ? 'This message could not be decrypted'
+        : 'Waiting for the session key';
+  }
+};
+
 export const MessageBubble = ({
   message,
   isOwn,
@@ -64,7 +83,8 @@ export const MessageBubble = ({
   const [openPanel, setOpenPanel] = useState<'emoji' | 'more' | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
 
-  const isLocked = !message.attachment && UNDECRYPTABLE.has(message.body);
+  const isLocked =
+    !message.attachment && (UNDECRYPTABLE.has(message.body) || Boolean(message.failure));
   const hasText = Boolean(message.body) && !isLocked;
   // A message the server has not acknowledged yet has no stable id to hang a
   // reaction off, so reacting waits for the echo — a fraction of a second.
@@ -193,9 +213,7 @@ export const MessageBubble = ({
           {isLocked ? (
             <span className="flex items-center gap-2 text-[13px] italic">
               <ShieldOff className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
-              {message.body === '[Unable to decrypt]'
-                ? 'This message could not be decrypted'
-                : 'Waiting for the session key'}
+              {lockedMessage(message)}
             </span>
           ) : null}
 

@@ -5,6 +5,10 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 
+# Epochs are stored in a signed 32-bit column.
+MAX_EPOCH = 2**31 - 1
+
+
 class ChatMessageEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -25,6 +29,9 @@ class ChatMessageEvent(BaseModel):
     # encrypts to one device's chain, so a two-device recipient needs two ciphertexts.
     # Group messages use the single "*" key: Sender Keys produce one ciphertext for all.
     envelopes: dict[str, str] = Field(default_factory=dict, max_length=64)
+    # Required for group chats, absent for direct ones. Checked against the chat's current
+    # membership epoch before anything is stored.
+    group_epoch: int | None = Field(default=None, ge=0, le=MAX_EPOCH)
     is_media: bool = False
     sent_at: datetime | None = None
 
@@ -86,8 +93,51 @@ class SenderKeyEvent(BaseModel):
     # Server-resolved, as for chat messages: the recipient keys its session on it.
     sender_device_row_id: str | None = None
     target_id: UUID
+    # The membership epoch this key belongs to. A distribution for any other epoch is
+    # refused: it was made for a membership that is no longer the group's.
+    group_epoch: int = Field(ge=0, le=MAX_EPOCH)
     ciphertext: str = Field(min_length=1)
     sent_at: datetime | None = None
+
+
+class SenderKeyRequestEvent(BaseModel):
+    """
+    "I am missing your sender key for this group epoch; please send it again."
+
+    Carries no key material, so it travels in the clear like a typing indicator. The
+    server only checks that both ends are current members of a group and that the epoch
+    is the group's present one. What happens next is the target's decision: it answers
+    over its pairwise session, to the requester's devices, or it does not answer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["sender_key_request"]
+    chat_id: UUID
+    # The member asking. Checked against the socket user like every other event.
+    sender_id: UUID
+    sender_device_id: str | None = None
+    sender_device_row_id: str | None = None
+    # The member being asked to send their key again.
+    target_id: UUID
+    group_epoch: int = Field(ge=0, le=MAX_EPOCH)
+    sent_at: datetime | None = None
+
+
+class MembershipChangedEvent(BaseModel):
+    """
+    Server to client only, so deliberately absent from `RealtimeEvent`: a client must
+    not be able to send one.
+
+    Tells the remaining members that the group moved to a new epoch and they need to
+    rotate their sender keys.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["membership_changed"] = "membership_changed"
+    chat_id: UUID
+    membership_epoch: int
 
 
 class PresenceEvent(BaseModel):
@@ -106,10 +156,13 @@ class ErrorEvent(BaseModel):
 
     type: Literal["error"] = "error"
     detail: str
+    # Machine-readable, so a client does not have to match on the wording of `detail`.
+    # Currently: "stale_group_epoch".
+    code: str | None = None
 
 
 RealtimeEvent = Annotated[
-    ChatMessageEvent | WebRTCSignalEvent | TypingEvent | SenderKeyEvent,
+    ChatMessageEvent | WebRTCSignalEvent | TypingEvent | SenderKeyEvent | SenderKeyRequestEvent,
     Field(discriminator="type"),
 ]
 realtime_event_adapter = TypeAdapter(RealtimeEvent)
@@ -122,6 +175,7 @@ class ChatMessageRecord(BaseModel):
     sender_device_row_id: str | None = None
     # The one envelope addressed to the requesting device.
     ciphertext: str
+    group_epoch: int | None = None
     status: str
     is_media: bool
     sent_at: datetime
@@ -159,6 +213,7 @@ class DemoChatSummary(BaseModel):
     # needs the distinction without having to count members itself.
     kind: Literal["room", "direct"] = "direct"
     member_count: int = 0
+    membership_epoch: int = 0
     summary: str
     members: list[DemoChatMember]
 

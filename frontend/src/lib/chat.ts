@@ -11,6 +11,16 @@ import type {
   StructuredMessagePayload,
 } from '../types/chat';
 
+/**
+ * The membership epoch to stamp on outbound traffic for a chat.
+ *
+ * Direct chats have no epoch; sending one there would be refused by the server.
+ */
+export const groupEpochOf = (chat: {
+  kind: 'room' | 'direct';
+  membership_epoch: number;
+}): number | undefined => (chat.kind === 'room' ? chat.membership_epoch : undefined);
+
 /** A delayed decrypt may update the view only while its conversation is still active. */
 export const belongsToActiveChat = (messageChatId: string, activeChatId: string | null): boolean =>
   activeChatId !== null && messageChatId === activeChatId;
@@ -336,7 +346,46 @@ export const mergeMessages = (
     );
   }
 
+  // A message we could already read must never be replaced by a failed read of itself.
+  // Deliveries are not exactly-once: a reconnect or a history load can present the same
+  // event again, and a second decrypt of a consumed message necessarily fails. Letting
+  // that failure overwrite the readable copy would turn a delivered message into an
+  // error bubble. A failed message may still be replaced, which is how a retry succeeds.
+  const existing = previousMessages[existingIndex];
+  if (incomingMessage.state === 'failed' && existing.state !== 'failed') {
+    return previousMessages;
+  }
+
   return previousMessages.map((message, index) =>
     index === existingIndex ? incomingMessage : message,
   );
+};
+
+/**
+ * Pick the ciphertext in an envelope map that is meant for this device, or null.
+ *
+ * The rules are strict on purpose, because the map comes from the relay:
+ *
+ * - a direct message is only ever read from the entry addressed to *this* device. The
+ *   shared `*` entry is a group convention and is ignored here, so a relay cannot hand
+ *   a direct chat an envelope that was not made for this device;
+ * - a group message is only ever read from the shared `*` entry, never from a
+ *   per-device one;
+ * - an empty entry is no entry.
+ *
+ * Null means the message is not addressed to this device (for example it predates the
+ * device). The caller reports that; it does not attempt a decrypt of nothing.
+ */
+export const selectEnvelope = (
+  envelopes: Record<string, string>,
+  deviceRowId: string | null | undefined,
+  kind: 'room' | 'direct' | null,
+): string | null => {
+  let candidate: string | undefined;
+  if (kind === 'room') {
+    candidate = Object.hasOwn(envelopes, '*') ? envelopes['*'] : undefined;
+  } else if (kind === 'direct' && deviceRowId && deviceRowId !== '*') {
+    candidate = Object.hasOwn(envelopes, deviceRowId) ? envelopes[deviceRowId] : undefined;
+  }
+  return candidate ? candidate : null;
 };

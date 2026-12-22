@@ -62,3 +62,6 @@ pnpm-debug.log*
 
 #Agents
 AGENTS.md
+
+#patches
+patch_files

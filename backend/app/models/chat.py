@@ -9,6 +9,7 @@ from sqlalchemy import (
     Enum as SQLEnum,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -39,6 +40,11 @@ class Chat(Base):
     name = Column(String, nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(UTC).replace(tzinfo=None))
+    # Group key epoch. Bumped, atomically, every time a member is added or removed.
+    # Group Sender Keys are only valid within one epoch: the server uses this counter to
+    # refuse group traffic that was keyed for a membership that no longer exists. It is
+    # a plain counter and says nothing about key material.
+    membership_epoch = Column(Integer, nullable=False, default=0, server_default="0")
 
 
 class ChatMember(Base):
@@ -78,6 +84,10 @@ class Message(Base):
     client_message_id = Column(String, nullable=False)
 
     is_media = Column(Boolean, default=False)
+
+    # The membership epoch a group message was encrypted under. Null for direct chats.
+    # Recipients need it to pick the right sender key when reading history.
+    group_epoch = Column(Integer, nullable=True)
 
     status = Column(SQLEnum(MessageStatus), default=MessageStatus.SENT)
     # Server-assigned receive time. The client's own timestamp is advisory only: a

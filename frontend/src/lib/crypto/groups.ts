@@ -6,7 +6,7 @@
  * therefore depend on 1:1 sessions working, and inherit their authentication -- a
  * distribution message can only have come from someone who holds that pairwise session.
  */
-import { fromBase64, fromUtf8, toBase64, utf8 } from './primitives';
+import { KEY_LEN, fromBase64, fromUtf8, toBase64, utf8 } from './primitives';
 import {
   acceptDistribution,
   buildDistribution,
@@ -22,6 +22,74 @@ import { DecryptionFailure } from './session';
 
 /** Marks a pairwise plaintext as a sender key distribution rather than a chat message. */
 const DISTRIBUTION_MARKER = '_wc_sender_key';
+
+/** Largest value the uint32 iteration field of the wire format can carry. */
+const MAX_ITERATION = 0xffffffff;
+
+/**
+ * Where a group's chains for one membership epoch live.
+ *
+ * Epoch 0 is the original, pre-epoch format and keeps the bare group id, so groups that
+ * existed before epochs still decrypt exactly as they did. Later epochs get their own
+ * scope, and because the scope is also the distribution id it is part of every
+ * ciphertext's associated data: a message cannot be relabelled as belonging to a
+ * different epoch, and a chain from one epoch cannot be used in another.
+ */
+export const senderKeyScope = (groupId: string, epoch: number): string => {
+  if (!Number.isInteger(epoch) || epoch < 0) {
+    throw new RangeError('Group epoch must be a non-negative integer.');
+  }
+  return epoch === 0 ? groupId : `${groupId}@${epoch}`;
+};
+
+/**
+ * We hold no sender key for this member in this epoch.
+ *
+ * Distinct from a failed authentication so callers can say what is actually wrong
+ * (waiting for a key) instead of implying the message was tampered with.
+ */
+export class MissingSenderKey extends DecryptionFailure {
+  readonly groupId: string;
+  readonly senderId: string;
+  readonly epoch: number;
+
+  constructor(groupId: string, senderId: string, epoch: number) {
+    super('No sender key for this member in this group epoch yet.');
+    this.name = 'MissingSenderKey';
+    this.groupId = groupId;
+    this.senderId = senderId;
+    this.epoch = epoch;
+  }
+}
+
+/**
+ * A sender key distribution was well formed but must not be trusted: wrong group, a
+ * sender that is not who the pairwise session says it is, or a non-member.
+ */
+export class InvalidDistribution extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidDistribution';
+  }
+}
+
+/**
+ * What the caller knows about a distribution from *outside* its plaintext.
+ *
+ * Everything inside the plaintext is chosen by whoever encrypted it, so none of it can
+ * be used to decide who the sender is. These values come from the authenticated
+ * channel instead.
+ */
+export type DistributionContext = {
+  /** The group the distribution arrived for (the chat id on the relay event). */
+  groupId: string;
+  /** The membership epoch the relay event named; the server only relays the current one. */
+  epoch: number;
+  /** Who the pairwise session says sent it: the user whose ratchet decrypted it. */
+  authenticatedSenderId: string;
+  /** The group's current membership, from the server. */
+  memberIds: readonly string[];
+};
 
 export type EncodedDistribution = {
   [DISTRIBUTION_MARKER]: 1;
@@ -53,16 +121,36 @@ export const decodeDistribution = (plaintext: string): SenderKeyDistribution | n
     if (parsed[DISTRIBUTION_MARKER] !== 1) {
       return null;
     }
-    if (!parsed.distributionId || !parsed.senderId || !parsed.chainKey || !parsed.signingPublicKey) {
+    if (
+      typeof parsed.distributionId !== 'string' ||
+      typeof parsed.senderId !== 'string' ||
+      typeof parsed.chainKey !== 'string' ||
+      typeof parsed.signingPublicKey !== 'string' ||
+      !parsed.distributionId ||
+      !parsed.senderId
+    ) {
+      return null;
+    }
+
+    // The iteration is attacker-controlled once a member is hostile. Anything that is not
+    // a uint32 would wrap in the wire format and desynchronise the chain.
+    const iteration = parsed.iteration ?? 0;
+    if (!Number.isInteger(iteration) || iteration < 0 || iteration > MAX_ITERATION) {
+      return null;
+    }
+
+    const chainKey = fromBase64(parsed.chainKey);
+    const signingPublicKey = fromBase64(parsed.signingPublicKey);
+    if (chainKey.length !== KEY_LEN || signingPublicKey.length !== KEY_LEN) {
       return null;
     }
 
     return {
       distributionId: parsed.distributionId,
       senderId: parsed.senderId,
-      iteration: parsed.iteration ?? 0,
-      chainKey: fromBase64(parsed.chainKey),
-      signingPublicKey: fromBase64(parsed.signingPublicKey),
+      iteration,
+      chainKey,
+      signingPublicKey,
     };
   } catch {
     return null;
@@ -106,31 +194,36 @@ export class GroupSessionManager {
   }
 
   /**
-   * Encrypt a group message, along with any sender key distributions that still need
-   * sending.
+   * Encrypt a group message under the given epoch's chain, along with any sender key
+   * distributions that still need sending.
    *
-   * Distributions are produced for every member each time the chain is created or
-   * rotated. They are encrypted here but sent by the caller, because delivery is the
-   * app's job.
+   * The first send in an epoch creates a fresh chain, with new random key material and a
+   * new signing key, and distributes it to `memberIds`. That is what makes removal
+   * effective: nothing a departed member holds is an input to the new chain.
+   *
+   * `memberIds` must be the *current* roster. Distributions are encrypted here but sent
+   * by the caller, because delivery is the app's job.
    */
   encrypt(
     groupId: string,
+    epoch: number,
     memberIds: string[],
     plaintext: string,
   ): Promise<{ message: string; distributions: PendingDistribution[] }> {
+    const scope = senderKeyScope(groupId, epoch);
     return this.enqueue(groupId, () => this.store.withExclusiveLock(`group:${groupId}`, async () => {
-      let state = await this.store.loadSenderKey(groupId, this.selfId);
+      let state = await this.store.loadSenderKey(scope, this.selfId);
       let distributions: PendingDistribution[] = [];
 
       if (!state) {
-        state = createSenderKey(groupId, this.selfId);
+        state = createSenderKey(scope, this.selfId);
         distributions = await this.buildDistributions(state, memberIds);
       }
 
       const result = await senderKeyEncrypt(
         state,
         utf8(plaintext),
-        groupAssociatedData(groupId, this.selfId),
+        groupAssociatedData(scope, this.selfId),
       );
       await this.store.saveSenderKey(result.state);
 
@@ -138,14 +231,23 @@ export class GroupSessionManager {
     }));
   }
 
-  /** Decrypt a group message from `senderId`. */
-  decrypt(groupId: string, senderId: string, ciphertextBase64: string): Promise<string> {
+  /**
+   * Decrypt a group message from `senderId` that was sent under `epoch`.
+   *
+   * Fails closed: with no chain for that sender and epoch this throws
+   * {@link MissingSenderKey} rather than trying some other epoch's key.
+   */
+  decrypt(
+    groupId: string,
+    epoch: number,
+    senderId: string,
+    ciphertextBase64: string,
+  ): Promise<string> {
+    const scope = senderKeyScope(groupId, epoch);
     return this.enqueue(groupId, () => this.store.withExclusiveLock(`group:${groupId}`, async () => {
-      const state = await this.store.loadSenderKey(groupId, senderId);
+      const state = await this.store.loadSenderKey(scope, senderId);
       if (!state) {
-        // We have not received this member's sender key yet. Their next distribution
-        // will arrive over the pairwise session and later messages will decrypt.
-        throw new DecryptionFailure('No sender key for this member yet.');
+        throw new MissingSenderKey(groupId, senderId, epoch);
       }
 
       let message: Uint8Array;
@@ -157,11 +259,7 @@ export class GroupSessionManager {
 
       let result;
       try {
-        result = await senderKeyDecrypt(
-          state,
-          message,
-          groupAssociatedData(groupId, senderId),
-        );
+        result = await senderKeyDecrypt(state, message, groupAssociatedData(scope, senderId));
       } catch (error) {
         throw new DecryptionFailure('Group message failed authentication.', { cause: error });
       }
@@ -171,33 +269,109 @@ export class GroupSessionManager {
     }));
   }
 
-  /** Store a sender key received from another member. */
-  async acceptDistribution(distribution: SenderKeyDistribution): Promise<void> {
+  /**
+   * Store a sender key received from another member.
+   *
+   * Fails closed. The distribution's own fields are attacker-chosen, so before anything
+   * is stored it must agree with what the authenticated pairwise session proved:
+   *
+   * - it is for the group it arrived for, not another one;
+   * - its claimed owner is the user whose session decrypted it. Without this a member
+   *   could install a chain for *someone else* under their own signing key and then
+   *   forge that person's messages;
+   * - that user is currently a member of the group.
+   */
+  async acceptDistribution(
+    distribution: SenderKeyDistribution,
+    context: DistributionContext,
+  ): Promise<void> {
+    // The distribution id is the epoch scope, so this one comparison checks both the group
+    // and the epoch the relay event claimed.
+    const scope = senderKeyScope(context.groupId, context.epoch);
+    if (distribution.distributionId !== scope) {
+      throw new InvalidDistribution(
+        'Sender key distribution is for a different group or membership epoch.',
+      );
+    }
+    if (distribution.senderId !== context.authenticatedSenderId) {
+      throw new InvalidDistribution(
+        'Sender key distribution names a different owner than the session that carried it.',
+      );
+    }
+    if (!context.memberIds.includes(context.authenticatedSenderId)) {
+      throw new InvalidDistribution('Sender key distribution is from a non-member.');
+    }
     if (distribution.senderId === this.selfId) {
       // Our own key, echoed back from another device. Ours is authoritative.
       return;
     }
-    await this.store.withExclusiveLock(`group:${distribution.distributionId}`, () =>
-      this.store.saveSenderKey(acceptDistribution(distribution)),
-    );
+
+    await this.store.withExclusiveLock(`group:${context.groupId}`, async () => {
+      const existing = await this.store.loadSenderKey(scope, distribution.senderId);
+      if (
+        existing &&
+        existing.iteration >= distribution.iteration &&
+        existing.signingPublicKey.length === distribution.signingPublicKey.length &&
+        existing.signingPublicKey.every((byte, index) => byte === distribution.signingPublicKey[index])
+      ) {
+        // The same chain, delivered again (a resync, or a retry). Keeping what we have
+        // preserves its skipped message keys and never winds the chain backwards.
+        return;
+      }
+      await this.store.saveSenderKey(acceptDistribution(distribution));
+    });
   }
 
   /**
-   * Rotate our sender key for a group and redistribute it.
+   * Begin our chain for a new membership epoch and return the distributions to send.
    *
-   * Required whenever someone leaves: they keep the chain key they were given, so
-   * without rotation they can still read everything sent afterwards.
+   * Call this when the group moves to `epoch`. It is idempotent: if our chain for that
+   * epoch already exists it returns nothing, because it was already distributed.
+   * Previous epochs' chains are left alone so late messages from them can still be read.
    */
-  rotate(groupId: string, memberIds: string[]): Promise<PendingDistribution[]> {
+  startEpoch(
+    groupId: string,
+    epoch: number,
+    memberIds: string[],
+  ): Promise<PendingDistribution[]> {
+    const scope = senderKeyScope(groupId, epoch);
     return this.enqueue(groupId, () => this.store.withExclusiveLock(`group:${groupId}`, async () => {
-      const state = createSenderKey(groupId, this.selfId);
+      if (await this.store.loadSenderKey(scope, this.selfId)) {
+        return [];
+      }
+      const state = createSenderKey(scope, this.selfId);
       const distributions = await this.buildDistributions(state, memberIds);
       await this.store.saveSenderKey(state);
       return distributions;
     }));
   }
 
-  /** Forget every chain for a group, for example when we leave it. */
+  /**
+   * Re-send our chain for `epoch` to one member who asked for it.
+   *
+   * Used to answer a key request. It sends the chain as it is *now*, so the requester
+   * can read what we send from here on, not what we sent before; history they missed
+   * stays unreadable to them. Returns nothing if we have no chain of our own for that
+   * epoch (we never redistribute a chain someone else owns), in which case the caller
+   * should start the epoch instead.
+   */
+  distributeTo(groupId: string, epoch: number, userId: string): Promise<PendingDistribution[]> {
+    const scope = senderKeyScope(groupId, epoch);
+    return this.enqueue(groupId, () => this.store.withExclusiveLock(`group:${groupId}`, async () => {
+      if (userId === this.selfId) {
+        return [];
+      }
+      const state = await this.store.loadSenderKey(scope, this.selfId);
+      // Only a chain we own has a signing private key. Anything else is a chain we were
+      // *given*, and handing it on would let us vouch for someone else's key.
+      if (!state?.signingPrivateKey) {
+        return [];
+      }
+      return this.buildDistributions(state, [userId]);
+    }));
+  }
+
+  /** Forget every chain for a group, in every epoch, for example when we leave it. */
   async forget(groupId: string): Promise<void> {
     await this.store.withExclusiveLock(`group:${groupId}`, () =>
       this.store.clearSenderKeys(groupId),

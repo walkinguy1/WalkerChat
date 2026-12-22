@@ -813,10 +813,18 @@ export class CryptoStore {
    * keeping them around only preserves keys a departed member also holds.
    */
   async clearSenderKeys(distributionId: string): Promise<void> {
+    // A group's chains live under its bare id (epoch 0) and under `<id>@<epoch>` for later
+    // epochs, so one range covers every epoch. Group ids are fixed-length UUIDs, so no
+    // other group's scope can fall inside it.
     const readTx = this.db.transaction(STORE_SENDER_KEYS, 'readonly');
-    const ids = (await request(
-      readTx.objectStore(STORE_SENDER_KEYS).index('distributionId').getAllKeys(distributionId),
-    )) as string[];
+    const ids = (
+      (await request(
+        readTx
+          .objectStore(STORE_SENDER_KEYS)
+          .index('distributionId')
+          .getAllKeys(IDBKeyRange.bound(distributionId, `${distributionId}@\uffff`)),
+      )) as string[]
+    ).filter((id) => id.startsWith(`${distributionId}/`) || id.startsWith(`${distributionId}@`));
 
     if (ids.length === 0) {
       return;

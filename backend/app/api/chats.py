@@ -11,8 +11,14 @@ from app.models import Chat, ChatType, Device
 from app.models.user import User
 from app.models.contact import Contact, ContactBlock, ContactRequest
 from app.core.runtime_state import increment_with_ttl
-from app.schemas.chat import ChatHistoryResponse, DemoUserProfile
-from app.services.chat import get_recent_messages, user_is_chat_member
+from app.core.ws_manager import manager
+from app.schemas.chat import ChatHistoryResponse, DemoUserProfile, MembershipChangedEvent
+from app.services.chat import (
+    chat_member_ids,
+    current_membership_epoch,
+    get_recent_messages,
+    user_is_chat_member,
+)
 from app.services.chat_admin import (
     add_chat_member,
     block_user,
@@ -57,6 +63,24 @@ async def _contact_rate_limit(request: Request, user_id: UUID, action: str) -> N
     attempts = await increment_with_ttl(f"contacts:{action}:{user_id}:{host}", config.auth_rate_limit_window_seconds)
     if attempts > min(config.auth_rate_limit_attempts, 30):
         raise HTTPException(status_code=429, detail="Too many contact actions. Try again later.")
+
+
+async def _announce_membership_change(session: AsyncSession, chat_id: UUID) -> int:
+    """
+    Tell the current members that the group moved to a new epoch.
+
+    The members then rotate their sender keys. Delivery is best effort: a client that is
+    offline learns the epoch from its next bootstrap instead, and the server refuses its
+    stale-epoch group traffic until it catches up.
+    """
+    epoch = await current_membership_epoch(session, chat_id)
+    recipients = await chat_member_ids(session, chat_id)
+    event = MembershipChangedEvent(chat_id=chat_id, membership_epoch=epoch)
+    try:
+        await manager.publish(event.model_dump(mode="json"), recipients)
+    except Exception:  # noqa: BLE001 - the change is already committed; do not fail it.
+        pass
+    return epoch
 
 
 async def _member_chat(chat_id: UUID, user: User, session: AsyncSession) -> Chat:
@@ -149,7 +173,11 @@ async def add_member(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
 
-    return {"added": added}
+    if not added:
+        return {"added": False, "membership_epoch": await current_membership_epoch(session, chat.id)}
+
+    epoch = await _announce_membership_change(session, chat.id)
+    return {"added": True, "membership_epoch": epoch}
 
 
 @router.delete("/{chat_id}/members/{user_id}", status_code=status.HTTP_200_OK)
@@ -179,7 +207,8 @@ async def remove_member(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
 
-    return {"removed": True, "sender_key_rotation_required": True}
+    epoch = await _announce_membership_change(session, chat.id)
+    return {"removed": True, "sender_key_rotation_required": True, "membership_epoch": epoch}
 
 
 @router.patch("/{chat_id}", status_code=status.HTTP_200_OK)

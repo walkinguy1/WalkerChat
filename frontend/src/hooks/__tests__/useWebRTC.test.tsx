@@ -1,0 +1,109 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useWebRTC } from '../useWebRTC';
+
+const track = () => ({ enabled: true, stop: vi.fn() });
+const makeStream = () => {
+  const audio = track();
+  return { audio, getTracks: () => [audio], getAudioTracks: () => [audio], getVideoTracks: () => [] };
+};
+
+class FakePeer {
+  static instances: FakePeer[] = [];
+  connectionState = 'new';
+  remoteDescription: unknown = null;
+  localDescription: unknown = null;
+  onicecandidate = null;
+  ontrack = null;
+  onconnectionstatechange: (() => void) | null = null;
+  addTrack = vi.fn();
+  addIceCandidate = vi.fn(async () => undefined);
+  createOffer = vi.fn(async () => ({ type: 'offer', sdp: 'offer' }));
+  createAnswer = vi.fn(async () => ({ type: 'answer', sdp: 'answer' }));
+  setLocalDescription = vi.fn(async (value: unknown) => { this.localDescription = value; });
+  setRemoteDescription = vi.fn(async (value: unknown) => { this.remoteDescription = value; });
+  close = vi.fn();
+  constructor() { FakePeer.instances.push(this); }
+}
+
+describe('one-to-one calls', () => {
+  const sendSignal = vi.fn(() => true);
+  const getUserMedia = vi.fn();
+  beforeEach(() => {
+    FakePeer.instances = [];
+    vi.clearAllMocks();
+    vi.stubGlobal('RTCPeerConnection', FakePeer);
+    vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia } });
+  });
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it('requests microphone only and stops tracks on hangup', async () => {
+    const stream = makeStream();
+    getUserMedia.mockResolvedValue(stream);
+    const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
+    await act(async () => { await result.current.startCall('audio'); });
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: true, video: false });
+    act(() => result.current.toggleMute());
+    expect(stream.audio.enabled).toBe(false);
+    act(() => result.current.hangUp());
+    expect(stream.audio.stop).toHaveBeenCalled();
+    expect(FakePeer.instances[0].close).toHaveBeenCalled();
+    expect(result.current.status).toBe('idle');
+  });
+
+  it('stops media acquired after a call was cancelled', async () => {
+    const stream = makeStream();
+    let resolve!: (value: unknown) => void;
+    getUserMedia.mockReturnValue(new Promise((done) => { resolve = done; }));
+    const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
+    let pending!: Promise<unknown>;
+    act(() => { pending = result.current.startCall('audio'); });
+    act(() => result.current.hangUp());
+    await act(async () => { resolve(stream); await pending; });
+    expect(stream.audio.stop).toHaveBeenCalled();
+    expect(FakePeer.instances).toHaveLength(0);
+  });
+
+  it('queues candidates for the ringing call and ignores stale calls', async () => {
+    getUserMedia.mockResolvedValue(makeStream());
+    const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
+    const signal = { type: 'webrtc_offer' as const, call_id: 'current', sender_id: 'peer', media: 'audio' as const, payload: { sdp: 'offer' } };
+    await act(async () => {
+      await result.current.handleSignal(signal);
+      await result.current.handleSignal(signal);
+      await result.current.handleSignal({ ...signal, type: 'webrtc_ice', call_id: 'old', payload: { candidate: { candidate: 'old' } } });
+      await result.current.handleSignal({ ...signal, type: 'webrtc_ice', payload: { candidate: { candidate: 'current' } } });
+    });
+    expect(sendSignal).not.toHaveBeenCalled();
+    await act(async () => { await result.current.acceptCall(); });
+    expect(FakePeer.instances[0].addIceCandidate).toHaveBeenCalledTimes(1);
+    expect(FakePeer.instances[0].addIceCandidate).toHaveBeenCalledWith({ candidate: 'current' });
+  });
+
+  it('reports permission denial and releases the call on socket closure', async () => {
+    const onError = vi.fn();
+    getUserMedia.mockRejectedValueOnce(new DOMException('private detail', 'NotAllowedError'));
+    const { result, rerender } = renderHook(({ open }) => useWebRTC({ sendSignal, iceServers: [], socketOpen: open, onError }), { initialProps: { open: true } });
+    await act(async () => { await result.current.startCall('audio'); });
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('denied'));
+    const stream = makeStream();
+    getUserMedia.mockResolvedValue(stream);
+    await act(async () => { await result.current.startCall('audio'); });
+    rerender({ open: false });
+    expect(stream.audio.stop).toHaveBeenCalled();
+    expect(result.current.status).toBe('error');
+  });
+
+  it('ends a persistently disconnected call and permits a new one', async () => {
+    vi.useFakeTimers();
+    getUserMedia.mockResolvedValue(makeStream());
+    const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
+    await act(async () => { await result.current.startCall('audio'); });
+    const peer = FakePeer.instances[0];
+    act(() => { peer.connectionState = 'disconnected'; peer.onconnectionstatechange?.(); });
+    act(() => { vi.advanceTimersByTime(15000); });
+    expect(peer.close).toHaveBeenCalled();
+    expect(result.current.status).toBe('error');
+  });
+});
