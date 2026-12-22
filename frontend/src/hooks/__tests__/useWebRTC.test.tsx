@@ -27,6 +27,12 @@ class FakePeer {
   constructor() { FakePeer.instances.push(this); }
 }
 
+const route = { chatId: 'chat', peerId: 'peer' };
+const offer = {
+  type: 'webrtc_offer' as const, call_id: 'current', chat_id: 'chat', sender_id: 'peer',
+  media: 'audio' as const, payload: { sdp: 'offer' },
+};
+
 describe('one-to-one calls', () => {
   const sendSignal = vi.fn(() => true);
   const getUserMedia = vi.fn();
@@ -42,7 +48,7 @@ describe('one-to-one calls', () => {
     const stream = makeStream();
     getUserMedia.mockResolvedValue(stream);
     const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
-    await act(async () => { await result.current.startCall('audio'); });
+    await act(async () => { await result.current.startCall('audio', route); });
     expect(getUserMedia).toHaveBeenCalledWith({ audio: true, video: false });
     act(() => result.current.toggleMute());
     expect(stream.audio.enabled).toBe(false);
@@ -58,7 +64,7 @@ describe('one-to-one calls', () => {
     getUserMedia.mockReturnValue(new Promise((done) => { resolve = done; }));
     const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
     let pending!: Promise<unknown>;
-    act(() => { pending = result.current.startCall('audio'); });
+    act(() => { pending = result.current.startCall('audio', route); });
     act(() => result.current.hangUp());
     await act(async () => { resolve(stream); await pending; });
     expect(stream.audio.stop).toHaveBeenCalled();
@@ -68,7 +74,7 @@ describe('one-to-one calls', () => {
   it('queues candidates for the ringing call and ignores stale calls', async () => {
     getUserMedia.mockResolvedValue(makeStream());
     const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
-    const signal = { type: 'webrtc_offer' as const, call_id: 'current', sender_id: 'peer', media: 'audio' as const, payload: { sdp: 'offer' } };
+    const signal = { type: 'webrtc_offer' as const, call_id: 'current', chat_id: 'chat', sender_id: 'peer', media: 'audio' as const, payload: { sdp: 'offer' } };
     await act(async () => {
       await result.current.handleSignal(signal);
       await result.current.handleSignal(signal);
@@ -85,11 +91,11 @@ describe('one-to-one calls', () => {
     const onError = vi.fn();
     getUserMedia.mockRejectedValueOnce(new DOMException('private detail', 'NotAllowedError'));
     const { result, rerender } = renderHook(({ open }) => useWebRTC({ sendSignal, iceServers: [], socketOpen: open, onError }), { initialProps: { open: true } });
-    await act(async () => { await result.current.startCall('audio'); });
+    await act(async () => { await result.current.startCall('audio', route); });
     expect(onError).toHaveBeenCalledWith(expect.stringContaining('denied'));
     const stream = makeStream();
     getUserMedia.mockResolvedValue(stream);
-    await act(async () => { await result.current.startCall('audio'); });
+    await act(async () => { await result.current.startCall('audio', route); });
     rerender({ open: false });
     expect(stream.audio.stop).toHaveBeenCalled();
     expect(result.current.status).toBe('error');
@@ -99,11 +105,40 @@ describe('one-to-one calls', () => {
     vi.useFakeTimers();
     getUserMedia.mockResolvedValue(makeStream());
     const { result } = renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
-    await act(async () => { await result.current.startCall('audio'); });
+    await act(async () => { await result.current.startCall('audio', route); });
     const peer = FakePeer.instances[0];
     act(() => { peer.connectionState = 'disconnected'; peer.onconnectionstatechange?.(); });
     act(() => { vi.advanceTimersByTime(15000); });
     expect(peer.close).toHaveBeenCalled();
     expect(result.current.status).toBe('error');
   });
+
+  const render = () => renderHook(() => useWebRTC({ sendSignal, iceServers: [], socketOpen: true }));
+  const addressed = { chat_id: 'chat', target_id: 'peer' };
+
+  it('answers the caller and rejects a second caller in their own chat', async () => {
+    getUserMedia.mockResolvedValue(makeStream());
+    const { result } = render();
+    await act(async () => { await result.current.handleSignal(offer); });
+    await act(async () => {
+      await result.current.handleSignal({ ...offer, call_id: 'other', chat_id: 'chat-2', sender_id: 'mallory' });
+    });
+    expect(sendSignal).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'webrtc_reject', chat_id: 'chat-2', target_id: 'mallory',
+    }));
+    await act(async () => { await result.current.acceptCall(); });
+    expect(sendSignal).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'webrtc_answer', ...addressed }));
+  });
+
+  it('ignores a hang-up or reject that is not from this call peer', async () => {
+    const { result } = render();
+    await act(async () => { await result.current.handleSignal(offer); });
+    await act(async () => {
+      await result.current.handleSignal({ ...offer, type: 'webrtc_hangup', sender_id: 'mallory' });
+      await result.current.handleSignal({ ...offer, type: 'webrtc_reject', chat_id: 'chat-2' });
+    });
+    expect(result.current.status).toBe('ringing');
+  });
+
+
 });

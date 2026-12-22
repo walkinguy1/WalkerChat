@@ -453,24 +453,16 @@ const App = () => {
 
   const sendCallSignal = useCallback(
     (signal: OutboundSignal) => {
-      if (!activeChat || !currentUser || !peer) {
+      if (!currentUser) {
         return false;
       }
 
-      return sendMessage({
-        type: signal.type,
-        chat_id: activeChat.id,
-        call_id: signal.call_id,
-        sender_id: currentUser.id,
-        target_id: peer.user_id,
-        media: signal.media,
-        payload: signal.payload,
-      } satisfies WebRtcSignalEvent);
+      return sendMessage({ ...signal, sender_id: currentUser.id } satisfies WebRtcSignalEvent);
     },
     // sendMessage is re-created each render but only reads a socket ref, so it
     // is safe to leave out of the dependency list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeChat, currentUser, peer],
+    [currentUser],
   );
 
   const call = useWebRTC({
@@ -479,6 +471,11 @@ const App = () => {
     socketOpen: isSocketOpen,
     onError: (message) => pushToast(message),
   });
+
+  // Named from the call's own chat, which need not be the one that is open.
+  const callPeer = bootstrap?.chats
+    .find((chat) => chat.id === call.callRoute?.chatId)
+    ?.members.find((member) => member.user_id === call.callRoute?.peerId);
 
   useEffect(() => {
     handleSignalRef.current = (signal) => {
@@ -1657,8 +1654,8 @@ const App = () => {
   };
 
   const handleStartCall = async (media: CallMediaKind) => {
-    if (!peer) {
-      pushToast('Select a chat with a peer before starting a call.');
+    if (!activeChat || activeChat.kind !== 'direct' || !peer) {
+      pushToast('Select a direct chat before starting a call.');
       return;
     }
 
@@ -1667,7 +1664,7 @@ const App = () => {
       return;
     }
 
-    await call.startCall(media);
+    await call.startCall(media, { chatId: activeChat.id, peerId: peer.user_id });
   };
 
   /** Sidebar rows, with the newest decrypted line as the preview. */
@@ -1879,7 +1876,7 @@ const App = () => {
           verification={safetyNumber.state}
           onOpenSafetyNumber={() => setIsSafetyNumberOpen(true)}
           isPeerTyping={typingUserId === peer?.user_id}
-          canCall={Boolean(peer) && !call.isCallActive && isSocketOpen}
+          canCall={activeChat?.kind === 'direct' && Boolean(peer) && !call.isCallActive && isSocketOpen}
           onlineCount={onlineMemberCount}
           onStartCall={(media) => void handleStartCall(media)}
           onOpenSidebar={() => setIsSidebarOpen(true)}
@@ -1925,8 +1922,8 @@ const App = () => {
         status={call.status}
         connectionNotice={iceNotice}
         mediaKind={call.mediaKind}
-        peerName={peer?.display_name ?? 'Peer'}
-        peerInitials={peer?.initials}
+        peerName={callPeer?.display_name ?? 'Peer'}
+        peerInitials={callPeer?.initials}
         localStream={call.localStream}
         remoteStream={call.remoteStream}
         incomingCall={call.incomingCall}

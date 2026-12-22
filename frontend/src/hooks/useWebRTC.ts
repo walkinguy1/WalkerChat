@@ -23,7 +23,12 @@ export type CallStatus =
   | 'ended'
   | 'error';
 
+/** The conversation and person a call belongs to, fixed for the life of the call. */
+export type CallRoute = { chatId: string; peerId: string };
+
 export type OutboundSignal = {
+  chat_id: string;
+  target_id: string;
   type: WebRtcSignalType;
   call_id: string;
   media: CallMediaKind;
@@ -84,6 +89,10 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
   const generationRef = useRef(0);
   const disconnectTimerRef = useRef<number | null>(null);
   const mediaKindRef = useRef<CallMediaKind>('video');
+  // The ref drives signaling and is cleared on teardown; the state only labels the
+  // overlay, so it survives to name the peer on a "Call failed" screen.
+  const routeRef = useRef<CallRoute | null>(null);
+  const [callRoute, setCallRoute] = useState<CallRoute | null>(null);
 
   // Keeping these in refs means the teardown callback never goes stale and the
   // unmount effect does not re-run whenever a stream changes.
@@ -96,6 +105,13 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     iceServersRef.current = iceServers;
     onErrorRef.current = onError;
   }, [iceServers, onError, sendSignal]);
+
+  const send = useCallback(
+    (signal: Omit<OutboundSignal, 'chat_id' | 'target_id'>, route = routeRef.current) =>
+      route !== null &&
+      sendSignalRef.current({ ...signal, chat_id: route.chatId, target_id: route.peerId }),
+    [],
+  );
 
   const stopLocalMedia = useCallback(() => {
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -123,6 +139,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       setIsMuted(false);
       setIsCameraOff(false);
       callIdRef.current = null;
+      routeRef.current = null;
       pendingCandidatesRef.current = [];
       pendingCallIdRef.current = null;
       setStatus(nextStatus);
@@ -154,7 +171,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
         if (!event.candidate) {
           return;
         }
-        sendSignalRef.current({
+        send({
           type: 'webrtc_ice',
           call_id: callId,
           media,
@@ -204,7 +221,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       peerRef.current = peer;
       return peer;
     },
-    [fail, teardown],
+    [fail, send, teardown],
   );
 
   const drainPendingCandidates = useCallback(async (peer: RTCPeerConnection) => {
@@ -222,7 +239,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
 
   /** Place a call. Returns the generated call id, or null when setup failed. */
   const startCall = useCallback(
-    async (media: CallMediaKind) => {
+    async (media: CallMediaKind, route: CallRoute) => {
       if (peerRef.current || callIdRef.current || incomingCallRef.current) {
         return null;
       }
@@ -230,6 +247,8 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       const callId = crypto.randomUUID();
       const generation = ++generationRef.current;
       callIdRef.current = callId;
+      routeRef.current = route;
+      setCallRoute(route);
       mediaKindRef.current = media;
       setMediaKind(media);
       setStatus('dialing');
@@ -257,7 +276,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
         await peer.setLocalDescription(offer);
         if (generation !== generationRef.current) return null;
 
-        const delivered = sendSignalRef.current({
+        const delivered = send({
           type: 'webrtc_offer',
           call_id: callId,
           media,
@@ -275,7 +294,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
         return null;
       }
     },
-    [createPeerConnection, fail],
+    [createPeerConnection, fail, send],
   );
 
   /** Accept the pending inbound call. */
@@ -296,7 +315,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       stream = await navigator.mediaDevices.getUserMedia(mediaConstraints(pending.media));
     } catch (error) {
       if (generation !== generationRef.current) return;
-      sendSignalRef.current({
+      send({
         type: 'webrtc_reject',
         call_id: pending.callId,
         media: pending.media,
@@ -328,7 +347,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       await peer.setLocalDescription(answer);
       if (generation !== generationRef.current) return;
 
-      if (!sendSignalRef.current({
+      if (!send({
         type: 'webrtc_answer',
         call_id: pending.callId,
         media: pending.media,
@@ -337,7 +356,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     } catch {
       if (generation === generationRef.current) fail('Unable to answer the call.');
     }
-  }, [createPeerConnection, drainPendingCandidates, fail]);
+  }, [createPeerConnection, drainPendingCandidates, fail, send]);
 
   /** Decline the pending inbound call. */
   const rejectCall = useCallback(() => {
@@ -346,7 +365,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
       return;
     }
 
-    sendSignalRef.current({
+    send({
       type: 'webrtc_reject',
       call_id: pending.callId,
       media: pending.media,
@@ -354,14 +373,14 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     });
 
     teardown('idle');
-  }, [incomingCall, teardown]);
+  }, [incomingCall, send, teardown]);
 
   /** End an in-progress call and tell the peer. */
   const hangUp = useCallback(() => {
     const callId = callIdRef.current;
 
     if (callId) {
-      sendSignalRef.current({
+      send({
         type: 'webrtc_hangup',
         call_id: callId,
         media: mediaKindRef.current,
@@ -370,7 +389,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     }
 
     teardown('idle');
-  }, [teardown]);
+  }, [send, teardown]);
 
   const toggleMute = useCallback(() => {
     const tracks = localStreamRef.current?.getAudioTracks() ?? [];
@@ -404,12 +423,23 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
   const handleSignal = useCallback(
     async (signal: {
       type: WebRtcSignalType;
+      chat_id: string;
       call_id: string;
       sender_id: string;
       media: CallMediaKind;
       payload: Record<string, unknown>;
     }) => {
       const peer = peerRef.current;
+      const from: CallRoute = { chatId: signal.chat_id, peerId: signal.sender_id };
+
+      // Everything after the offer must come from the person and chat of this call.
+      const route = routeRef.current;
+      if (
+        signal.type !== 'webrtc_offer' &&
+        (route?.chatId !== from.chatId || route.peerId !== from.peerId)
+      ) {
+        return;
+      }
 
       switch (signal.type) {
         case 'webrtc_offer': {
@@ -417,12 +447,10 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
           // live call.
           if (signal.call_id === callIdRef.current || signal.call_id === incomingCallRef.current?.callId) return;
           if (peer || callIdRef.current || incomingCallRef.current) {
-            sendSignalRef.current({
-              type: 'webrtc_reject',
-              call_id: signal.call_id,
-              media: signal.media,
-              payload: { reason: 'busy' },
-            });
+            send(
+              { type: 'webrtc_reject', call_id: signal.call_id, media: signal.media, payload: { reason: 'busy' } },
+              from,
+            );
             return;
           }
 
@@ -438,6 +466,10 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
             fromUserId: signal.sender_id,
           };
           incomingCallRef.current = incoming;
+          routeRef.current = from;
+          setCallRoute(from);
+          mediaKindRef.current = signal.media;
+          setMediaKind(signal.media);
           setIncomingCall(incoming);
           setStatus('ringing');
           return;
@@ -510,7 +542,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
           return;
       }
     },
-    [drainPendingCandidates, fail, teardown],
+    [drainPendingCandidates, fail, send, teardown],
   );
 
   // Release camera and microphone if the component unmounts mid-call. Depends
@@ -533,6 +565,7 @@ export const useWebRTC = ({ sendSignal, iceServers, socketOpen, onError }: UseWe
     localStream,
     remoteStream,
     incomingCall,
+    callRoute,
     isMuted,
     isCameraOff,
     isCallActive: status !== 'idle' && status !== 'ended' && status !== 'error',
