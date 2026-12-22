@@ -327,3 +327,15 @@ Summary of what changed:
 
 Deploy note: clients that predate this phase cannot send group messages or distribute
 sender keys, so deploy the backend and frontend together.
+
+## Phase 7 — one-to-one WebRTC calls
+
+Call lifecycle and configuration improvements are implemented. The browser
+releases late media requests, ignores stale candidates, handles persistent
+disconnects and warns about missing TURN. Compose forwards the backend ICE
+settings. See [phase-07-webrtc.md](phase-07-webrtc.md) for configuration and
+the manual network matrix.
+
+The backend authorization review and forged-signaling tests remain outstanding.
+Real camera, microphone, TURN and cross-network tests have not been run.
+Automated results are recorded in the Phase 7 report.
