@@ -155,6 +155,7 @@ const App = () => {
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
   const [iceServers, setIceServers] = useState<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const [iceNotice, setIceNotice] = useState<string | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isSafetyNumberOpen, setIsSafetyNumberOpen] = useState(false);
@@ -475,6 +476,7 @@ const App = () => {
   const call = useWebRTC({
     sendSignal: sendCallSignal,
     iceServers,
+    socketOpen: isSocketOpen,
     onError: (message) => pushToast(message),
   });
 
@@ -495,11 +497,15 @@ const App = () => {
       .then((servers) => {
         if (isActive && servers.length) {
           setIceServers(servers);
+          setIceNotice(servers.some((server) => [server.urls].flat().some((url) => /^turns?:/i.test(url)))
+            ? null : 'No TURN relay is configured. Calls may not connect on some networks.');
         }
       })
-      .catch((error) => {
-        // Falling back to public STUN still works on most home networks.
-        console.warn('Unable to load ICE configuration, using defaults.', error);
+      .catch(() => {
+        if (isActive) {
+          setIceServers(DEFAULT_ICE_SERVERS);
+          setIceNotice('Call configuration unavailable. Some networks may not connect.');
+        }
       });
 
     return () => {
@@ -1917,6 +1923,7 @@ const App = () => {
 
       <CallOverlay
         status={call.status}
+        connectionNotice={iceNotice}
         mediaKind={call.mediaKind}
         peerName={peer?.display_name ?? 'Peer'}
         peerInitials={peer?.initials}
