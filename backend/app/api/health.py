@@ -2,7 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,26 +99,28 @@ async def detailed_health_check(db: AsyncSession = Depends(get_db)) -> Dict[str,
 
 
 @router.get("/readiness")
-async def readiness_check() -> Dict[str, Any]:
-    """Readiness probe for Kubernetes/container orchestration."""
+async def readiness_check(response: Response) -> Dict[str, Any]:
+    """Report whether the application can reach its required dependencies."""
     try:
         # Check if database is ready
         async with SessionLocal() as session:
             await session.execute(text("SELECT 1"))
         
-        # Check if Redis is ready (if available)
+        # Redis is optional for the local development process.
         if manager.redis:
             await manager.redis.ping()
+        elif get_settings().app_env != "development":
+            raise RuntimeError("Redis connection unavailable.")
         
         return {
             "status": "ready",
             "timestamp": datetime.now(UTC).isoformat()
         }
-    except Exception as e:
+    except Exception:
+        response.status_code = 503
         return {
             "status": "not_ready",
             "timestamp": datetime.now(UTC).isoformat(),
-            "error": str(e)
         }
 
 
