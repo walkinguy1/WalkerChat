@@ -341,3 +341,23 @@ place. Calls are limited to unblocked direct chats, and each call stays bound to
 its own chat and peer.
 Real camera, microphone, TURN and cross-network tests have not been run.
 Automated results are recorded in the Phase 7 report.
+
+## Phase 8 — staging deployment preparation
+
+The Docker image supports Render's port and the frontend includes a Pages
+fallback. The provider setup guide is [phase-08-deployment.md](phase-08-deployment.md).
+Database pooling is bounded, shutdown disposes connections, and the read-only
+preflight checks the database revision and storage bucket. Readiness reports
+unavailable dependencies with HTTP 503.
+
+| Check | Result |
+|---|---|
+| Frontend build and lint | Passed |
+| Frontend tests | Passed, 278 tests |
+| Backend tests | Passed, 165 tests |
+| Backend compile and migration/model check | Passed, 11 tables and 63 columns |
+| Compose example configuration | Passed |
+| Live provider connectivity and deployment | Not performed |
+
+No deployment, provider changes or live migrations were performed. Staging
+configuration validation and security review remain outstanding.
