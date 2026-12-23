@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://walker:change-this-postgres-password@localhost:5432/walkerchat"
     )
+    database_pool_size: int = Field(default=3, gt=0)
+    database_max_overflow: int = Field(default=2, ge=0)
     redis_url: str = "redis://localhost:6379/0"
     websocket_channel: str = "walkerchat:deliveries"
     cors_origins: list[str] = Field(

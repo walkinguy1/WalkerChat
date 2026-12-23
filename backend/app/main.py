@@ -16,7 +16,7 @@ from app.api.media import router as media_router
 from app.api.ws import router as ws_router
 from app.api.webrtc import router as webrtc_router
 from app.core.config import Settings, get_settings
-from app.core.database import SessionLocal, verify_database_schema
+from app.core.database import SessionLocal, engine, verify_database_schema
 from app.core.runtime_state import close_runtime_redis
 from app.core.storage import ensure_media_bucket
 from app.core.ws_manager import manager
@@ -47,6 +47,7 @@ def create_app(config: Settings | None = None) -> FastAPI:
         finally:
             await manager.shutdown()
             await close_runtime_redis()
+            await engine.dispose()
 
     application = FastAPI(
         title=app_settings.app_name,
