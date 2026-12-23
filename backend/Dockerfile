@@ -12,3 +12,6 @@ COPY . .
 
 # Expose the API port
 EXPOSE 8000
+
+# Render supplies PORT. Compose can continue to override the command locally.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
